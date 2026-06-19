@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="theme-color" content="#0a0e17">
+    <title>XAU/USD Signal Bot</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #0a0e17;
+            color: #e1e5eb;
+            min-height: 100vh;
+            -webkit-text-size-adjust: 100%;
+            -webkit-tap-highlight-color: transparent;
+        }
+        .header {
+            background: linear-gradient(135deg, #1a1f2e 0%, #0d1117 100%);
+            padding: 16px 20px;
+            border-bottom: 1px solid #21262d;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            position: sticky;
+            top: 0;
+            z-index: 100;
+        }
+        .header h1 { font-size: 18px; color: #f0b90b; white-space: nowrap; }
+        .header-right {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+        .header .price {
+            font-size: 20px;
+            font-weight: bold;
+            color: #fff;
+        }
+        .container {
+            max-width: 1400px;
+            margin: 0 auto;
+            padding: 12px;
+        }
+        .signal-card {
+            background: linear-gradient(135deg, #1a1f2e 0%, #141922 100%);
+            border-radius: 12px;
+            padding: 16px;
+            margin-bottom: 12px;
+            border: 1px solid #21262d;
+        }
+        .signal-direction {
+            font-size: 36px;
+            font-weight: bold;
+            text-align: center;
+            padding: 16px;
+            border-radius: 8px;
+            margin-bottom: 16px;
+        }
+        .signal-direction.BUY { background: rgba(0, 200, 83, 0.15); color: #00c853; }
+        .signal-direction.SELL { background: rgba(255, 23, 68, 0.15); color: #ff1744; }
+        .signal-direction.NEUTRAL { background: rgba(255, 193, 7, 0.15); color: #ffc107; }
+        .signal-meta {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 10px;
+            margin-bottom: 16px;
+        }
+        .meta-box {
+            background: #0d1117;
+            padding: 12px 8px;
+            border-radius: 8px;
+            text-align: center;
+        }
+        .meta-box .label {
+            font-size: 10px;
+            color: #8b949e;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin-bottom: 4px;
+        }
+        .meta-box .value { font-size: 18px; font-weight: bold; }
+        .meta-box .value.buy { color: #00c853; }
+        .meta-box .value.sell { color: #ff1744; }
+        .strength-bar {
+            display: flex;
+            gap: 6px;
+            justify-content: center;
+            padding-top: 4px;
+        }
+        .strength-dot {
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            background: #21262d;
+        }
+        .strength-dot.active { background: #f0b90b; }
+        .grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 12px;
+        }
+        .indicator-card {
+            background: linear-gradient(135deg, #1a1f2e 0%, #141922 100%);
+            border-radius: 12px;
+            padding: 16px;
+            border: 1px solid #21262d;
+        }
+        .indicator-card h3 { color: #f0b90b; margin-bottom: 12px; font-size: 14px; }
+        .indicator-row {
+            display: flex;
+            justify-content: space-between;
+            padding: 8px 0;
+            border-bottom: 1px solid #21262d;
+            font-size: 14px;
+        }
+        .indicator-row:last-child { border-bottom: none; }
+        .indicator-row .name { color: #8b949e; }
+        .indicator-row .val { font-weight: bold; }
+        .reasons-list { list-style: none; padding: 0; }
+        .reasons-list li {
+            padding: 10px 12px;
+            margin-bottom: 6px;
+            border-radius: 6px;
+            font-size: 13px;
+            line-height: 1.4;
+        }
+        .reasons-list li.bullish { background: rgba(0, 200, 83, 0.1); border-left: 3px solid #00c853; }
+        .reasons-list li.bearish { background: rgba(255, 23, 68, 0.1); border-left: 3px solid #ff1744; }
+        .reasons-list li.neutral { background: rgba(255, 193, 7, 0.1); border-left: 3px solid #ffc107; }
+        .sr-levels {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+        .sr-tag {
+            padding: 5px 10px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: bold;
+        }
+        .sr-tag.support { background: rgba(0, 200, 83, 0.15); color: #00c853; }
+        .sr-tag.resistance { background: rgba(255, 23, 68, 0.15); color: #ff1744; }
+        .timestamp {
+            text-align: center;
+            color: #8b949e;
+            margin-top: 16px;
+            padding-bottom: 20px;
+            font-size: 12px;
+        }
+        .refresh-btn {
+            background: #f0b90b;
+            color: #0a0e17;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 6px;
+            font-weight: bold;
+            cursor: pointer;
+            font-size: 13px;
+            touch-action: manipulation;
+            min-height: 44px;
+            min-width: 44px;
+        }
+        .refresh-btn:active { background: #d4a40a; transform: scale(0.96); }
+        .error-banner {
+            background: rgba(255, 23, 68, 0.15);
+            border: 1px solid #ff1744;
+            border-radius: 8px;
+            padding: 12px;
+            margin-bottom: 12px;
+            text-align: center;
+            color: #ff1744;
+            font-size: 14px;
+        }
+        .loading { text-align: center; padding: 60px 20px; color: #8b949e; font-size: 16px; }
+
+        .tab-bar {
+            display: flex;
+            gap: 0;
+            background: #0d1117;
+            border-radius: 8px;
+            overflow: hidden;
+            margin-bottom: 12px;
+            border: 1px solid #21262d;
+        }
+        .tab-btn {
+            flex: 1;
+            background: none;
+            border: none;
+            color: #8b949e;
+            padding: 10px 8px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            touch-action: manipulation;
+            min-height: 44px;
+        }
+        .tab-btn.active {
+            background: #1a1f2e;
+            color: #f0b90b;
+        }
+        .tab-content { display: none; }
+        .tab-content.active { display: block; }
+
+        /* Pull-to-refresh indicator */
+        .pull-indicator {
+            text-align: center;
+            padding: 8px;
+            color: #f0b90b;
+            font-size: 12px;
+            display: none;
+        }
+        .pull-indicator.visible { display: block; }
+
+        /* Tablet and desktop */
+        @media (min-width: 768px) {
+            .header { padding: 20px 30px; }
+            .header h1 { font-size: 24px; }
+            .header .price { font-size: 28px; }
+            .container { padding: 20px; }
+            .signal-card { padding: 30px; margin-bottom: 20px; }
+            .signal-direction { font-size: 48px; padding: 20px; }
+            .signal-meta { grid-template-columns: repeat(4, 1fr); gap: 15px; }
+            .meta-box { padding: 15px; }
+            .meta-box .label { font-size: 12px; }
+            .meta-box .value { font-size: 22px; }
+            .grid { grid-template-columns: repeat(2, 1fr); gap: 20px; }
+            .indicator-card { padding: 20px; }
+            .indicator-row { font-size: 15px; }
+            .reasons-list li { font-size: 14px; }
+            .tab-bar { display: none; }
+            .tab-content { display: block !important; }
+            .timestamp { font-size: 14px; }
+        }
+
+        @media (min-width: 1200px) {
+            .grid { grid-template-columns: repeat(3, 1fr); }
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>XAU/USD</h1>
+        <div class="header-right">
+            <div class="price" id="current-price">...</div>
+            <button class="refresh-btn" onclick="fetchSignal()">Refresh</button>
+        </div>
+    </div>
+
+    <div class="container">
+        <div id="pull-indicator" class="pull-indicator">Refreshing...</div>
+        <div id="error-container"></div>
+        <div id="content">
+            <div class="loading">Loading signal data...</div>
+        </div>
+    </div>
+
+    <script>
+        let currentTab = 'signal';
+
+        function switchTab(tab) {
+            currentTab = tab;
+            document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+            document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+            document.querySelector(`[data-tab="${tab}"]`)?.classList.add('active');
+            document.getElementById(`tab-${tab}`)?.classList.add('active');
+        }
+
+        async function fetchSignal() {
+            const indicator = document.getElementById('pull-indicator');
+            indicator.classList.add('visible');
+            try {
+                const resp = await fetch('/api/signal');
+                const data = await resp.json();
+
+                if (data.error) {
+                    document.getElementById('error-container').innerHTML =
+                        `<div class="error-banner">${data.error}</div>`;
+                    return;
+                }
+
+                document.getElementById('error-container').innerHTML = '';
+                renderSignal(data);
+            } catch (e) {
+                document.getElementById('error-container').innerHTML =
+                    `<div class="error-banner">Failed to fetch signal: ${e.message}</div>`;
+            } finally {
+                indicator.classList.remove('visible');
+            }
+        }
+
+        function renderSignal(s) {
+            document.getElementById('current-price').textContent = `$${s.price.toFixed(2)}`;
+
+            const classifyReason = (r) => {
+                const lower = r.toLowerCase();
+                if (lower.includes('oversold') || lower.includes('bullish') || lower.includes('above') || lower.includes('golden') || lower.includes('support'))
+                    return 'bullish';
+                if (lower.includes('overbought') || lower.includes('bearish') || lower.includes('below') || lower.includes('death') || lower.includes('resistance'))
+                    return 'bearish';
+                return 'neutral';
+            };
+
+            const iv = s.indicator_values || {};
+
+            document.getElementById('content').innerHTML = `
+                <div class="signal-card">
+                    <div class="signal-direction ${s.direction}">${s.direction}</div>
+                    <div class="signal-meta">
+                        <div class="meta-box">
+                            <div class="label">Entry Price</div>
+                            <div class="value">$${s.price.toFixed(2)}</div>
+                        </div>
+                        <div class="meta-box">
+                            <div class="label">Stop Loss</div>
+                            <div class="value sell">$${s.stop_loss.toFixed(2)}</div>
+                        </div>
+                        <div class="meta-box">
+                            <div class="label">Take Profit</div>
+                            <div class="value buy">$${s.take_profit.toFixed(2)}</div>
+                        </div>
+                        <div class="meta-box">
+                            <div class="label">Strength</div>
+                            <div class="strength-bar">
+                                ${[1,2,3,4,5].map(i =>
+                                    `<div class="strength-dot ${i <= s.strength ? 'active' : ''}"></div>`
+                                ).join('')}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="tab-bar">
+                    <button class="tab-btn active" data-tab="signal" onclick="switchTab('signal')">Signal</button>
+                    <button class="tab-btn" data-tab="indicators" onclick="switchTab('indicators')">Indicators</button>
+                    <button class="tab-btn" data-tab="levels" onclick="switchTab('levels')">Levels</button>
+                </div>
+
+                <div id="tab-signal" class="tab-content active">
+                    <div class="grid">
+                        <div class="indicator-card">
+                            <h3>Signal Reasons</h3>
+                            <ul class="reasons-list">
+                                ${(s.reasons || []).map(r =>
+                                    `<li class="${classifyReason(r)}">${r}</li>`
+                                ).join('')}
+                            </ul>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="tab-indicators" class="tab-content">
+                    <div class="grid">
+                        <div class="indicator-card">
+                            <h3>Trend Indicators</h3>
+                            <div class="indicator-row">
+                                <span class="name">RSI (14)</span>
+                                <span class="val">${iv.rsi ?? 'N/A'}</span>
+                            </div>
+                            <div class="indicator-row">
+                                <span class="name">MACD</span>
+                                <span class="val">${iv.macd ?? 'N/A'}</span>
+                            </div>
+                            <div class="indicator-row">
+                                <span class="name">MACD Signal</span>
+                                <span class="val">${iv.macd_signal ?? 'N/A'}</span>
+                            </div>
+                            <div class="indicator-row">
+                                <span class="name">MACD Hist</span>
+                                <span class="val">${iv.macd_histogram ?? 'N/A'}</span>
+                            </div>
+                        </div>
+
+                        <div class="indicator-card">
+                            <h3>Moving Averages</h3>
+                            <div class="indicator-row">
+                                <span class="name">EMA 9</span>
+                                <span class="val">${iv.ema_short ?? 'N/A'}</span>
+                            </div>
+                            <div class="indicator-row">
+                                <span class="name">EMA 21</span>
+                                <span class="val">${iv.ema_long ?? 'N/A'}</span>
+                            </div>
+                            <div class="indicator-row">
+                                <span class="name">SMA 50</span>
+                                <span class="val">${iv.sma ?? 'N/A'}</span>
+                            </div>
+                        </div>
+
+                        <div class="indicator-card">
+                            <h3>Volatility & Momentum</h3>
+                            <div class="indicator-row">
+                                <span class="name">BB Upper</span>
+                                <span class="val">${iv.bollinger_upper ?? 'N/A'}</span>
+                            </div>
+                            <div class="indicator-row">
+                                <span class="name">BB Middle</span>
+                                <span class="val">${iv.bollinger_middle ?? 'N/A'}</span>
+                            </div>
+                            <div class="indicator-row">
+                                <span class="name">BB Lower</span>
+                                <span class="val">${iv.bollinger_lower ?? 'N/A'}</span>
+                            </div>
+                            <div class="indicator-row">
+                                <span class="name">Stoch K</span>
+                                <span class="val">${iv.stochastic_k ?? 'N/A'}</span>
+                            </div>
+                            <div class="indicator-row">
+                                <span class="name">Stoch D</span>
+                                <span class="val">${iv.stochastic_d ?? 'N/A'}</span>
+                            </div>
+                            <div class="indicator-row">
+                                <span class="name">ATR (14)</span>
+                                <span class="val">${iv.atr ?? 'N/A'}</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="tab-levels" class="tab-content">
+                    <div class="grid">
+                        <div class="indicator-card">
+                            <h3>Support Levels</h3>
+                            <div class="sr-levels">
+                                ${(iv.support_levels || []).map(l =>
+                                    `<span class="sr-tag support">$${l.toFixed(2)}</span>`
+                                ).join('') || '<span style="color:#8b949e">No levels detected</span>'}
+                            </div>
+                        </div>
+                        <div class="indicator-card">
+                            <h3>Resistance Levels</h3>
+                            <div class="sr-levels">
+                                ${(iv.resistance_levels || []).map(l =>
+                                    `<span class="sr-tag resistance">$${l.toFixed(2)}</span>`
+                                ).join('') || '<span style="color:#8b949e">No levels detected</span>'}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="timestamp">Last updated: ${s.timestamp}</div>
+            `;
+
+            switchTab(currentTab);
+        }
+
+        fetchSignal();
+        setInterval(fetchSignal, 60000);
+    </script>
+</body>
+</html>
