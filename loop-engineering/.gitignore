@@ -1,0 +1,6 @@
+# generated run artefacts
+*.html
+*.json
+run_console.txt
+__pycache__/
+*.pyc
