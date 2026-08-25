@@ -1,0 +1,534 @@
+//@version=6
+// =============================================================================
+//  ORB Toolkit — two published opening-range models in one TradingView strategy
+// =============================================================================
+//
+//  Rules extracted from two open-source Python backtesters:
+//
+//  MODEL A — "ORB Retrace (volume-profile pullback)"
+//      github.com/dws-data/nas-orb-backtester
+//      strategies/orb_retrace.py + backtest/volume_profile.py
+//      Opening range 09:30-09:45 ET, volume profile (VAH/POC/VAL) built from
+//      the ORB bars, breakout confirmed by a 1m CLOSE beyond the range by N%
+//      of range height, then a limit entry on the retrace back to a VP level.
+//      Stop at the ORB extreme, target a multiple of range height beyond it.
+//
+//  MODEL B — "Range Breakout (fixed stop/target)"
+//      github.com/giovannibrusco/nq-intraday-breakout
+//      src/nq_breakout/backtest.py
+//      90-minute range 09:30-11:00 ET, stop entry on the break of the range
+//      between 11:00 and 15:30 ET, max 2 trades/day, fixed 100pt stop and
+//      200pt target, longs may hold up to 5 sessions, shorts flat at the bell.
+//
+//  Both were written for NQ (CME Nasdaq-100). Model A needs 1-minute bars: its
+//  volume profile is built from the ORB bars themselves, so the profile is only
+//  meaningful at 1m. Model B was backtested on 5-minute bars.
+//
+//  WHAT IS NOT A 1:1 PORT — read before trusting a backtest:
+//    * Entry/target "spread". The Python books a worse-than-touch fill via a
+//      spread_pct of range height. Here that belongs in the strategy Properties
+//      tab (commission + slippage), which is TradingView's equivalent knob.
+//    * Model A's engine allows a stop on the entry bar. TradingView cannot exit
+//      on the bar an order filled, so entry-bar stops are missed — which makes
+//      results slightly optimistic against the Python.
+//    * The ORB window includes its end bar, matching pandas between_time() in
+//      the source. A 15-minute window therefore spans 09:30-09:45 inclusive
+//      (16 one-minute bars) and the first tradable bar is 09:46.
+//    * Model B's CME trading-day mapping (bars after 16:00 belong to the next
+//      session) is approximated by the calendar day in `Timezone`. Entries are
+//      unaffected; only multi-session hold counting can differ.
+//    * Model A's published results are "filtered" by higher-timeframe structure
+//      across 15m/1h/4h/1d. One configurable timeframe is implemented below.
+//
+//  Not financial advice. Neither source repository has been reconciled
+//  trade-by-trade against a live broker fill record.
+// =============================================================================
+
+strategy(
+     title                   = "ORB Toolkit — Retrace & Breakout",
+     shorttitle              = "ORB Toolkit",
+     overlay                 = true,
+     initial_capital         = 100000,
+     default_qty_type        = strategy.fixed,
+     default_qty_value       = 1,
+     pyramiding              = 0,
+     process_orders_on_close = true,
+     calc_on_every_tick      = false,
+     commission_type         = strategy.commission.cash_per_contract,
+     commission_value        = 2.5,
+     slippage                = 2)
+
+// ── Groups ───────────────────────────────────────────────────────────────────
+MODEL_A = "A · ORB Retrace (volume profile)"
+MODEL_B = "B · Range Breakout (fixed stop/target)"
+
+G_M  = "Model"
+G_A  = "Model A · ORB retrace"
+G_AL = "Model A · long variant"
+G_AS = "Model A · short variant"
+G_B  = "Model B · range breakout"
+G_SZ = "Position sizing"
+G_ST = "Market-structure filter"
+G_VZ = "Display"
+
+model     = input.string(MODEL_A, "Model", options = [MODEL_A, MODEL_B], group = G_M)
+tz        = input.string("America/New_York", "Timezone", group = G_M, tooltip = "Session times and the day boundary are evaluated in this timezone.")
+dirFilter = input.string("Both", "Trade direction", options = ["Both", "Long only", "Short only"], group = G_M)
+
+// ── Model A ──────────────────────────────────────────────────────────────────
+aOrbStart = input.string("09:30", "ORB start (HH:MM)", group = G_A)
+aOrbLen   = input.int(15, "ORB length (minutes)", minval = 1, group = G_A, tooltip = "The end bar is included, matching the source's pandas between_time(). Trading starts one minute later.")
+aCutoff   = input.string("15:30", "Entry cutoff (HH:MM)", group = G_A)
+aFlat     = input.string("15:55", "Force flat (HH:MM)", group = G_A, tooltip = "The position is closed at this bar's close, so leave at least one bar before the session ends.")
+aRows     = input.int(24, "Volume profile rows", minval = 4, maxval = 200, group = G_A, tooltip = "24 matches TradingView's Fixed Range Volume Profile default, which the source targets.")
+aVaPct    = input.float(70, "Value area (%)", minval = 10, maxval = 100, step = 5, group = G_A)
+aStopBuf  = input.float(0.0, "Stop buffer (% of ORB height)", minval = 0, step = 0.5, group = G_A, tooltip = "Extra room beyond the stop level, as a percentage of the opening range height.")
+aTgtMode  = input.string("ORB extension", "Target mode", options = ["ORB extension", "R multiple"], group = G_A)
+aTgtMult  = input.float(1.0, "Target · × ORB height beyond the ORB extreme", minval = 0.1, step = 0.1, group = G_A)
+aTgtR     = input.float(1.0, "Target · × R (R-multiple mode)", minval = 0.1, step = 0.1, group = G_A)
+
+alThr   = input.int(15, "Long · confirmation threshold (% of ORB height)", minval = 1, maxval = 200, group = G_AL)
+alLevel = input.string("POC", "Long · entry level", options = ["VAH", "POC", "VAL"], group = G_AL)
+alStop  = input.string("ORB extreme", "Long · stop", options = ["ORB extreme", "VP extreme", "POC"], group = G_AL, tooltip = "VP extreme means VAL for longs. Entry VAL + stop VP extreme is rejected: entry and stop would be the same price.")
+asThr   = input.int(20, "Short · confirmation threshold (% of ORB height)", minval = 1, maxval = 200, group = G_AS)
+asLevel = input.string("POC", "Short · entry level", options = ["VAH", "POC", "VAL"], group = G_AS)
+asStop  = input.string("ORB extreme", "Short · stop", options = ["ORB extreme", "VP extreme", "POC"], group = G_AS, tooltip = "VP extreme means VAH for shorts. Entry VAH + stop VP extreme is rejected: entry and stop would be the same price.")
+
+// ── Model B ──────────────────────────────────────────────────────────────────
+bWinStart = input.string("09:30", "Range start (HH:MM)", group = G_B)
+bWinEnd   = input.string("11:00", "Range end (HH:MM, exclusive)", group = G_B)
+bTrdStart = input.string("11:00", "Entries from (HH:MM)", group = G_B)
+bTrdEnd   = input.string("15:30", "Last session bar (HH:MM)", group = G_B, tooltip = "No entries on this bar. Shorts and maxed-out longs are closed at its close.")
+bEntry    = input.string("Stop fill", "Entry fill", options = ["Stop fill", "Close fill"], group = G_B, tooltip = "The source reports both. The choice is worth roughly 15% of net PnL there and is unresolved.")
+bStopPts  = input.float(100, "Stop (index points)", minval = 0.25, step = 0.25, group = G_B, tooltip = "100 NQ points = $2,000 per full-size contract.")
+bTgtPts   = input.float(200, "Target (index points)", minval = 0.25, step = 0.25, group = G_B, tooltip = "200 NQ points = $4,000 per full-size contract.")
+bMaxTrd   = input.int(2, "Max trades per day", minval = 1, group = G_B)
+bMaxHold  = input.int(5, "Max long hold (sessions)", minval = 1, group = G_B, tooltip = "Shorts are always flat at the session close.")
+
+// ── Sizing ───────────────────────────────────────────────────────────────────
+szMode   = input.string("Risk % of equity", "Sizing", options = ["Risk % of equity", "Fixed contracts"], group = G_SZ)
+szRisk   = input.float(1.0, "Risk per trade (% of equity)", minval = 0.01, step = 0.1, group = G_SZ)
+szFixed  = input.int(1, "Fixed contracts", minval = 1, group = G_SZ)
+szMargin = input.float(0.0, "Margin per contract ($, 0 = no cap)", minval = 0, group = G_SZ, tooltip = "Model B caps size by margin. The source uses 23282.57 with a 15% buffer.")
+szBuffer = input.float(15, "Margin buffer (%)", minval = 0, group = G_SZ)
+szMinOne = input.bool(false, "Always take at least 1 contract", group = G_SZ)
+
+// ── Structure filter ─────────────────────────────────────────────────────────
+stOn   = input.bool(false, "Only trade with higher-timeframe structure", group = G_ST, tooltip = "Reproduces the swing tracker the source filters on: a matched recent-high/recent-low pair, flipped by whichever side breaks first, read live including the still-forming bar.")
+stTf   = input.timeframe("60", "Structure timeframe", group = G_ST)
+stBack = input.int(100, "Structure lookback (bars)", minval = 5, maxval = 400, group = G_ST)
+
+// ── Display ──────────────────────────────────────────────────────────────────
+vzRange = input.bool(true, "Plot range / ORB levels", group = G_VZ)
+vzVp    = input.bool(true, "Plot VAH / POC / VAL", group = G_VZ)
+vzTrade = input.bool(true, "Plot active stop & target", group = G_VZ)
+
+if timeframe.isdwm
+    runtime.error("ORB Toolkit needs an intraday chart — 1-minute for Model A, 5-minute for Model B.")
+
+// =============================================================================
+//  Helpers
+// =============================================================================
+
+// "HH:MM" -> minutes past midnight.
+f_mins(hhmm) =>
+    parts = str.split(hhmm, ":")
+    float m = array.size(parts) == 2 ? str.tonumber(array.get(parts, 0)) * 60 + str.tonumber(array.get(parts, 1)) : na
+    int(m)
+
+// Volume profile over a set of bars, matching backtest/volume_profile.py: each
+// bar's volume is spread evenly across the buckets its range touches, the POC
+// is the fullest bucket, and the value area grows outward from the POC toward
+// the heavier neighbour until it holds vaPct of total volume. Levels are
+// reported at bucket midpoints, the way TradingView displays them.
+f_volumeProfile(hs, ls, vs, rows, vaPct) =>
+    int   n        = array.size(hs)
+    float lowFloor = array.min(ls)
+    float highCeil = array.max(hs)
+    float bucket   = (highCeil - lowFloor) / rows
+    array<float> vol = array.new<float>(rows, 0.0)
+
+    if bucket > 0 and n > 0
+        for i = 0 to n - 1
+            float hi = array.get(hs, i)
+            float lo = array.get(ls, i)
+            float v  = array.get(vs, i)
+            // Zero-range bars carry no distributable volume — the source skips them.
+            if hi > lo and v > 0
+                int loIdx = math.max(0,        int(math.floor((lo - lowFloor) / bucket)))
+                int hiIdx = math.min(rows - 1, int(math.floor((hi - lowFloor) / bucket)))
+                if loIdx <= hiIdx
+                    float share = v / (hiIdx - loIdx + 1)
+                    for j = loIdx to hiIdx
+                        array.set(vol, j, array.get(vol, j) + share)
+
+    int   pocIdx = array.indexof(vol, array.max(vol))
+    float total  = array.sum(vol)
+    int   upper  = pocIdx
+    int   lower  = pocIdx
+
+    if total > 0
+        float goal = total * vaPct / 100.0
+        float acc  = array.get(vol, pocIdx)
+        while acc < goal
+            bool canUp = upper < rows - 1
+            bool canDn = lower > 0
+            if not canUp and not canDn
+                break
+            float nextUp = canUp ? array.get(vol, upper + 1) : 0.0
+            float nextDn = canDn ? array.get(vol, lower - 1) : 0.0
+            if canUp and (not canDn or nextUp >= nextDn)
+                upper := upper + 1
+                acc   := acc + nextUp
+            else
+                lower := lower - 1
+                acc   := acc + nextDn
+
+    // [POC, VAH, VAL] at bucket midpoints.
+    array.from(lowFloor + pocIdx * bucket + bucket / 2, lowFloor + upper * bucket + bucket / 2, lowFloor + lower * bucket + bucket / 2)
+
+// Opposite swing level after a breakout, per the source's swing tracker: walk
+// back while the pullback stays one-directional, then take the extreme of those
+// bars — unless an inside bar appears, in which case the most recent inside
+// bar's own level wins.
+f_oppositeLevel(bullish, maxBack) =>
+    int o = 1
+    if bullish
+        while o < maxBack and high[o + 1] < high[o]
+            o := o + 1
+    else
+        while o < maxBack and low[o + 1] > low[o]
+            o := o + 1
+
+    float res = na
+    for k = 1 to o
+        if na(res) and high[k] < high[k + 1] and low[k] > low[k + 1]
+            res := bullish ? low[k] : high[k]
+
+    if na(res)
+        float acc = bullish ? low[1] : high[1]
+        for k = 1 to o
+            acc := bullish ? math.min(acc, low[k]) : math.max(acc, high[k])
+        res := acc
+    res
+
+// Matched recent-high / recent-low pair. Direction is whichever side broke last.
+f_structure(maxBack) =>
+    var string dir = na
+    var float  rh  = na
+    var float  rl  = na
+    if na(dir)
+        dir := close >= open ? "bullish" : "bearish"
+        rh  := high
+        rl  := low
+    else
+        bool nh = high > rh
+        bool nl = low  < rl
+        if nh and not nl
+            rl  := f_oppositeLevel(true, maxBack)
+            rh  := high
+            dir := "bullish"
+        else if nl and not nh
+            rh  := f_oppositeLevel(false, maxBack)
+            rl  := low
+            dir := "bearish"
+        else if nh and nl
+            // Both sides broken on one bar — the close breaks the tie.
+            if close >= open
+                rl  := f_oppositeLevel(true, maxBack)
+                rh  := high
+                dir := "bullish"
+            else
+                rh  := f_oppositeLevel(false, maxBack)
+                rl  := low
+                dir := "bearish"
+    [dir, rh, rl]
+
+// Contracts for a trade risking stopPts index points.
+f_qty(stopPts) =>
+    float q = 0.0
+    if szMode == "Fixed contracts"
+        q := szFixed
+    else
+        float eq      = strategy.equity
+        float nRisk   = stopPts > 0 and syminfo.pointvalue > 0 ? (szRisk / 100.0 * eq) / (stopPts * syminfo.pointvalue) : 0.0
+        float nMargin = szMargin > 0 ? eq / (szMargin * (1 + szBuffer / 100.0)) : nRisk
+        q := math.floor(math.min(nRisk, nMargin))
+        if szMinOne and q < 1
+            q := 1
+    math.max(q, 0)
+
+// =============================================================================
+//  Clock and day boundary
+// =============================================================================
+int tfM      = math.max(1, int(timeframe.in_seconds() / 60))
+int mins     = hour(time, tz) * 60 + minute(time, tz)
+// The next bar's clock. An order placed at this bar's close is live on that bar.
+int nextMins = mins + tfM
+
+int  dayKey     = year(time, tz) * 10000 + month(time, tz) * 100 + dayofmonth(time, tz)
+bool dayChanged = ta.change(dayKey) != 0
+
+var int sessionIdx = 0
+if dayChanged or barstate.isfirst
+    sessionIdx := sessionIdx + 1
+
+bool longOk  = dirFilter != "Short only"
+bool shortOk = dirFilter != "Long only"
+
+// =============================================================================
+//  Market-structure filter
+// =============================================================================
+[stDirClosed, stRh, stRl] = request.security(syminfo.tickerid, stTf, f_structure(stBack), lookahead = barmerge.lookahead_off)
+stBarTime = request.security(syminfo.tickerid, stTf, time, lookahead = barmerge.lookahead_off)
+
+// High and low of the still-forming structure bar, accumulated from chart bars.
+// The source reads structure live rather than waiting for the bar to close.
+bool stNewBar = ta.change(stBarTime) != 0
+var float stDevHigh = na
+var float stDevLow  = na
+stDevHigh := stNewBar or na(stDevHigh) ? high : math.max(stDevHigh, high)
+stDevLow  := stNewBar or na(stDevLow)  ? low  : math.min(stDevLow,  low)
+
+string stLive  = stDevHigh > stRh ? "bullish" : stDevLow < stRl ? "bearish" : stDirClosed
+bool stLongOk  = not stOn or stLive == "bullish"
+bool stShortOk = not stOn or stLive == "bearish"
+
+// =============================================================================
+//  MODEL A — ORB retrace
+// =============================================================================
+bool isA = model == MODEL_A
+
+int aStartM = f_mins(aOrbStart)
+int aEndM   = aStartM + aOrbLen          // inclusive end, per the source
+int aCutM   = f_mins(aCutoff)
+int aFlatM  = f_mins(aFlat)
+int aMinBar = math.max(1, int(aOrbLen * 2 / 3 / tfM))   // the source's ~2/3 coverage rule
+
+var array<float> aHs = array.new<float>()
+var array<float> aLs = array.new<float>()
+var array<float> aVs = array.new<float>()
+
+var float  aOrbHigh = na
+var float  aOrbLow  = na
+var float  aOrbSize = na
+var float  aVah     = na
+var float  aPoc     = na
+var float  aVal     = na
+var string aDir     = na
+var bool   aConf    = false
+var bool   aArmed   = false
+var bool   aDone    = false
+var float  aStop    = na
+var float  aTgt     = na
+
+bool aInOrb   = isA and mins >= aStartM and mins <= aEndM
+bool aOrbShut = isA and not aInOrb and aInOrb[1]
+bool aPost    = isA and mins > aEndM and mins <= aFlatM
+
+if isA and dayChanged
+    array.clear(aHs)
+    array.clear(aLs)
+    array.clear(aVs)
+    aOrbHigh := na
+    aOrbLow  := na
+    aOrbSize := na
+    aVah     := na
+    aPoc     := na
+    aVal     := na
+    aDir     := na
+    aConf    := false
+    aArmed   := false
+    aDone    := false
+
+if aInOrb
+    array.push(aHs, high)
+    array.push(aLs, low)
+    array.push(aVs, volume)
+
+// Range and volume profile are fixed the moment the ORB window shuts — on the
+// first tradable bar, which is where the source starts scanning.
+if aOrbShut and array.size(aHs) >= aMinBar
+    float h = array.max(aHs)
+    float l = array.min(aLs)
+    if h - l > 0
+        aOrbHigh := h
+        aOrbLow  := l
+        aOrbSize := h - l
+        vp = f_volumeProfile(aHs, aLs, aVs, aRows, aVaPct)
+        aPoc := math.max(aOrbLow, math.min(array.get(vp, 0), aOrbHigh))
+        aVah := math.min(array.get(vp, 1), aOrbHigh)
+        aVal := math.max(array.get(vp, 2), aOrbLow)
+
+if aPost and not na(aOrbSize) and not na(aVah)
+    // Direction: the first close outside the range claims the day.
+    if na(aDir)
+        if close > aOrbHigh
+            aDir := "long"
+        else if close < aOrbLow
+            aDir := "short"
+
+    // Confirmation: a close beyond the range by N% of its height. A wick
+    // through the level is not enough.
+    if not na(aDir) and not aConf
+        float thr = aOrbSize * (aDir == "long" ? alThr : asThr) / 100.0
+        aConf := aDir == "long" ? close >= aOrbHigh + thr : close <= aOrbLow - thr
+
+    bool aAllowed = aDir == "long" ? longOk and stLongOk : shortOk and stShortOk
+
+    // The order rests from the bar after confirmation until the entry cutoff.
+    if aConf and not aDone and strategy.position_size == 0 and nextMins < aCutM and aAllowed
+        bool   aIsLong = aDir == "long"
+        string levelSel = aIsLong ? alLevel : asLevel
+        string stopSel  = aIsLong ? alStop  : asStop
+
+        float level = aPoc
+        if levelSel == "VAH"
+            level := aVah
+        else if levelSel == "VAL"
+            level := aVal
+
+        float stopLevel = aPoc
+        if stopSel == "ORB extreme"
+            stopLevel := aIsLong ? aOrbLow : aOrbHigh
+        else if stopSel == "VP extreme"
+            stopLevel := aIsLong ? aVal : aVah
+
+        // Entry and stop must not land on the same price — the source rejects these.
+        bool degenerate = stopSel == "VP extreme" and ((aIsLong and levelSel == "VAL") or (not aIsLong and levelSel == "VAH"))
+
+        float buffer   = aOrbSize * aStopBuf / 100.0
+        float stopPx   = aIsLong ? stopLevel - buffer : stopLevel + buffer
+        float stopDist = aIsLong ? level - stopPx : stopPx - level
+
+        if not degenerate and stopDist > 0
+            float tgtPx = na
+            if aTgtMode == "R multiple"
+                tgtPx := aIsLong ? level + aTgtR * stopDist : level - aTgtR * stopDist
+            else
+                tgtPx := aIsLong ? aOrbHigh + aTgtMult * aOrbSize : aOrbLow - aTgtMult * aOrbSize
+            float q = f_qty(stopDist)
+            if q > 0
+                aStop  := stopPx
+                aTgt   := tgtPx
+                aArmed := true
+                strategy.entry(aIsLong ? "A-Long" : "A-Short", aIsLong ? strategy.long : strategy.short, qty = q, limit = level, comment = "retrace")
+
+// Pull the resting order once the entry window shuts.
+if isA and aArmed and strategy.position_size == 0 and (not aPost or nextMins >= aCutM)
+    strategy.cancel("A-Long")
+    strategy.cancel("A-Short")
+    aArmed := false
+
+if isA and strategy.position_size != 0
+    aDone  := true
+    aArmed := false
+    strategy.exit("A-Exit", stop = aStop, limit = aTgt, comment_loss = "stop", comment_profit = "target")
+    if mins >= aFlatM
+        strategy.close_all(comment = "eod")
+
+// =============================================================================
+//  MODEL B — range breakout
+// =============================================================================
+bool isB = model == MODEL_B
+
+int bWsM = f_mins(bWinStart)
+int bWeM = f_mins(bWinEnd)
+int bTsM = f_mins(bTrdStart)
+int bTeM = f_mins(bTrdEnd)
+
+var float bHigh    = na
+var float bLow     = na
+var bool  bReady   = false
+var int   bCount   = 0
+var int   bEntrySx = na
+var float bStop    = na
+var float bTgt     = na
+
+bool bInWin = isB and mins >= bWsM and mins < bWeM      // end exclusive
+bool bLast  = isB and mins >= bTeM and mins < bTeM + tfM
+
+if isB and dayChanged
+    bHigh  := na
+    bLow   := na
+    bReady := false
+    bCount := 0
+
+if bInWin
+    bHigh := na(bHigh) ? high : math.max(bHigh, high)
+    bLow  := na(bLow)  ? low  : math.min(bLow,  low)
+
+if isB and not bReady and mins >= bWeM and not na(bHigh)
+    bReady := true
+
+// A resting stop order fills on the *next* bar, a close fill on *this* one, so
+// the two entry styles are gated on different clocks. Neither may use the
+// session's last bar.
+bool bCanTrade    = isB and bReady and not na(bHigh) and bCount < bMaxTrd and strategy.position_size == 0
+bool bStopWindow  = bCanTrade and nextMins >= bTsM and nextMins < bTeM
+bool bCloseWindow = bCanTrade and mins     >= bTsM and mins     < bTeM
+
+if bEntry == "Stop fill" and bStopWindow
+    float q = f_qty(bStopPts)
+    if q > 0
+        // OCA so the unfilled side is pulled the moment the other one trades.
+        if longOk and stLongOk
+            strategy.entry("B-Long", strategy.long, qty = q, stop = bHigh, oca_name = "B-entry", oca_type = strategy.oca.cancel, comment = "break hi")
+        if shortOk and stShortOk
+            strategy.entry("B-Short", strategy.short, qty = q, stop = bLow, oca_name = "B-entry", oca_type = strategy.oca.cancel, comment = "break lo")
+else if bEntry == "Close fill" and bCloseWindow
+    float q = f_qty(bStopPts)
+    if q > 0
+        if high > bHigh and longOk and stLongOk
+            strategy.entry("B-Long", strategy.long, qty = q, comment = "break hi")
+        else if low < bLow and shortOk and stShortOk
+            strategy.entry("B-Short", strategy.short, qty = q, comment = "break lo")
+else if isB and strategy.position_size == 0
+    strategy.cancel("B-Long")
+    strategy.cancel("B-Short")
+
+// A fresh position: book it against the daily cap and set the bracket.
+if isB and strategy.position_size != 0 and strategy.position_size[1] == 0
+    bCount   := bCount + 1
+    bEntrySx := sessionIdx
+    bool bIsLong = strategy.position_size > 0
+    float px     = strategy.position_avg_price
+    bStop := bIsLong ? px - bStopPts : px + bStopPts
+    bTgt  := bIsLong ? px + bTgtPts  : px - bTgtPts
+
+if isB and strategy.position_size != 0
+    strategy.cancel("B-Long")
+    strategy.cancel("B-Short")
+    strategy.exit("B-Exit", stop = bStop, limit = bTgt, comment_loss = "stop", comment_profit = "target")
+
+    // Shorts never survive the session. Longs get bMaxHold sessions, counting
+    // the entry session as the first.
+    if bLast
+        bool bHeldLong = strategy.position_size > 0
+        int  heldDays  = sessionIdx - bEntrySx + 1
+        if not bHeldLong
+            strategy.close_all(comment = "eod short")
+        else if heldDays >= bMaxHold
+            strategy.close_all(comment = "max hold")
+
+// =============================================================================
+//  Plots
+// =============================================================================
+bool aLive = isA and aPost and not na(aOrbHigh)
+bool bLive = isB and not na(bHigh) and mins <= bTeM
+
+plot(vzRange and aLive ? aOrbHigh : vzRange and bLive ? bHigh : na, "Range high", #2962ff, 1, plot.style_linebr)
+plot(vzRange and aLive ? aOrbLow  : vzRange and bLive ? bLow  : na, "Range low",  #2962ff, 1, plot.style_linebr)
+plot(vzVp and aLive ? aVah : na, "VAH", #ff9800, 1, plot.style_linebr)
+plot(vzVp and aLive ? aPoc : na, "POC", #e91e63, 2, plot.style_linebr)
+plot(vzVp and aLive ? aVal : na, "VAL", #ff9800, 1, plot.style_linebr)
+
+bool inTrade = strategy.position_size != 0
+plot(vzTrade and inTrade ? (isA ? aStop : bStop) : na, "Stop",   color.red,  1, plot.style_linebr)
+plot(vzTrade and inTrade ? (isA ? aTgt  : bTgt)  : na, "Target", color.teal, 1, plot.style_linebr)
+
+bgcolor(aInOrb or bInWin ? color.new(color.blue, 92) : na, title = "Range window")
+
+// The bar that made the breakout tradable.
+plotshape(isA and aConf and not aConf[1] and aDir == "long",  "Confirmed long",  shape.triangleup,   location.belowbar, color.teal, size = size.tiny)
+plotshape(isA and aConf and not aConf[1] and aDir == "short", "Confirmed short", shape.triangledown, location.abovebar, color.red,  size = size.tiny)
