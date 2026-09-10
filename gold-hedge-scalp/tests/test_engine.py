@@ -63,13 +63,15 @@ class TestAccounting:
     def test_every_trade_reconciles(self, result):
         assert result.trades, "expected the strategy to trade on this fixture"
         for trade in result.trades:
-            expected = trade.gross_pnl - trade.cost - trade.commission
+            expected = (
+                trade.gross_pnl - trade.cost - trade.commission + trade.financing
+            )
             assert trade.net_pnl == pytest.approx(expected, abs=1e-6)
 
     def test_leg_pnl_sums_to_net_before_commission(self, result):
         for trade in result.trades:
             assert sum(trade.leg_pnl.values()) == pytest.approx(
-                trade.net_pnl + trade.commission, abs=1e-6
+                trade.net_pnl + trade.commission - trade.financing, abs=1e-6
             )
 
     def test_ending_equity_is_starting_plus_trade_pnl(self, result):

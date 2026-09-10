@@ -103,13 +103,16 @@ class TestEvaluate:
     def test_cost_decomposition_reconciles(self, result):
         costs = evaluate(result).costs
         assert costs.net_pnl == pytest.approx(
-            costs.gross_pnl - costs.spread_and_slippage - costs.commission
+            costs.gross_pnl
+            - costs.spread_and_slippage
+            - costs.commission
+            + costs.financing
         )
 
     def test_leg_pnl_sums_to_net_plus_commission(self, result):
         costs = evaluate(result).costs
         assert sum(costs.leg_costs.values()) == pytest.approx(
-            costs.net_pnl + costs.commission, abs=1e-6
+            costs.net_pnl + costs.commission - costs.financing, abs=1e-6
         )
 
     def test_profit_factor_is_positive_when_profitable(self, result):

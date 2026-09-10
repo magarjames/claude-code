@@ -37,6 +37,8 @@ class CostAnalysis:
     gross_pnl: float
     spread_and_slippage: float
     commission: float
+    financing: float             # signed as P&L: negative is a charge
+    nights_held: float
     net_pnl: float
     avg_cost_per_trade: float
     avg_cost_bps: float          # of gold-leg notional, round turn, both legs
@@ -129,14 +131,17 @@ def analyze_costs(trades: Sequence[Trade], result: BacktestResult) -> CostAnalys
     gross = sum(t.gross_pnl for t in trades)
     spread = sum(t.cost for t in trades)
     commission = sum(t.commission for t in trades)
+    financing = sum(t.financing for t in trades)
+    nights = sum(t.nights_held for t in trades)
     net = sum(t.net_pnl for t in trades)
     n = len(trades)
 
-    avg_cost = (spread + commission) / n if n else 0.0
+    avg_cost = (spread + commission - financing) / n if n else 0.0
     avg_notional = _mean([abs(t.gold_notional) for t in trades]) if n else 0.0
     avg_cost_bps = (avg_cost / avg_notional * 1e4) if avg_notional > 0 else 0.0
 
-    # Per-leg net P&L. Reading gold against the hedge leg is the fastest way to
+    # Per-leg net P&L, before commission and financing (those are charged at
+    # basket level). Reading gold against the hedge leg is the fastest way to
     # see whether the hedge is paying for itself or just bleeding spread.
     leg_costs: Dict[str, float] = {}
     for trade in trades:
@@ -148,9 +153,13 @@ def analyze_costs(trades: Sequence[Trade], result: BacktestResult) -> CostAnalys
         spread_and_slippage=spread,
         commission=commission,
         net_pnl=net,
+        financing=financing,
+        nights_held=nights,
         avg_cost_per_trade=avg_cost,
         avg_cost_bps=avg_cost_bps,
-        cost_share_of_gross=((spread + commission) / abs(gross)) if gross else math.inf,
+        cost_share_of_gross=(
+            (spread + commission - financing) / abs(gross) if gross else math.inf
+        ),
         leg_costs=leg_costs,
     )
 
@@ -255,6 +264,8 @@ def format_report(result: BacktestResult, title: str = "Hedged gold scalp") -> s
     lines.append(f"   Gross P&L (mid)    {costs.gross_pnl:>14,.2f}")
     lines.append(f"   Spread + slippage  {-costs.spread_and_slippage:>14,.2f}")
     lines.append(f"   Commission         {-costs.commission:>14,.2f}")
+    lines.append(f"   Financing (swap)   {costs.financing:>14,.2f}"
+                 f"   over {costs.nights_held:.0f} nights")
     lines.append(f"   Net                {costs.net_pnl:>14,.2f}")
     if perf.trades:
         share = (
@@ -269,6 +280,10 @@ def format_report(result: BacktestResult, title: str = "Hedged gold scalp") -> s
     lines.append("   Per-leg net P&L:")
     for symbol, pnl in sorted(costs.leg_costs.items(), key=lambda kv: kv[1]):
         lines.append(f"     {symbol:<10}       {pnl:>14,.2f}")
+    rule()
+
+    if result.stop_outs:
+        lines.append(f"   ** {result.stop_outs} broker stop-out(s) **")
     rule()
 
     lines.append(" HEDGE")

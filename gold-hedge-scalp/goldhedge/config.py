@@ -34,6 +34,16 @@ class InstrumentSpec:
     lot_step: float = 0.01
     max_lot: float = 100.0
 
+    # --- CFD financing -----------------------------------------------------
+    # Annual financing rate applied to open notional, as a signed fraction.
+    # NEGATIVE means you pay. Brokers quote a spread around the benchmark rate,
+    # so a long and a short in the same instrument normally BOTH cost money --
+    # which is why hedging does not hedge financing.
+    swap_long_annual: float = 0.0
+    swap_short_annual: float = 0.0
+    # Fraction of notional posted as margin. 0.05 is 20:1 leverage.
+    margin_rate: float = 0.05
+
     def half_spread(self) -> float:
         return self.spread / 2.0
 
@@ -46,6 +56,24 @@ class InstrumentSpec:
 
     def units_to_lots(self, units: float) -> float:
         return units / self.units_per_lot
+
+    def swap_rate(self, notional: float) -> float:
+        """Annual financing rate that applies to a position of ``notional``."""
+        return self.swap_long_annual if notional >= 0 else self.swap_short_annual
+
+    def financing(self, notional: float, nights: float, day_count: float = 360.0) -> float:
+        """Financing on ``notional`` held for ``nights``, signed as P&L.
+
+        Negative is a charge. The rate applies to the absolute notional; a short
+        position financed at a negative rate still pays.
+        """
+        if nights <= 0 or notional == 0.0:
+            return 0.0
+        return abs(notional) * self.swap_rate(notional) / day_count * nights
+
+    def required_margin(self, notional: float) -> float:
+        """Margin a broker holds against ``notional`` of this instrument."""
+        return abs(notional) * self.margin_rate
 
     def round_lots(self, lots: float) -> float:
         """Snap an unconstrained lot size onto the broker's tradable grid."""
@@ -72,6 +100,11 @@ XAUUSD = InstrumentSpec(
     spread=0.25,                # ~25 points on a decent ECN feed
     commission_per_lot=7.0,
     slippage_ticks=2.0,
+    # Long pays USD funding plus the broker's markup; short receives only a
+    # sliver of it back. ESMA caps retail gold at 20:1.
+    swap_long_annual=-0.065,
+    swap_short_annual=0.005,
+    margin_rate=0.05,
 )
 
 XAGUSD = InstrumentSpec(
@@ -81,6 +114,10 @@ XAGUSD = InstrumentSpec(
     spread=0.025,
     commission_per_lot=7.0,
     slippage_ticks=3.0,
+    swap_long_annual=-0.065,
+    swap_short_annual=0.005,
+    # Silver is an "other commodity" under ESMA: 10:1.
+    margin_rate=0.10,
 )
 
 DXY = InstrumentSpec(
@@ -90,11 +127,28 @@ DXY = InstrumentSpec(
     spread=0.030,
     commission_per_lot=0.0,
     slippage_ticks=2.0,
+    swap_long_annual=-0.040,
+    swap_short_annual=-0.005,
+    margin_rate=0.05,
 )
 
 DEFAULT_SPECS: Dict[str, InstrumentSpec] = {
     spec.symbol: spec for spec in (XAUUSD, XAGUSD, DXY)
 }
+
+
+def swap_points_to_annual(
+    points: float, tick_size: float, price: float, day_count: float = 360.0
+) -> float:
+    """Convert an MT5-style swap quote into the annual rate this module uses.
+
+    Brokers publish swap as points per lot per night, signed the same way
+    (negative means you pay). ``points`` times ``tick_size`` is the per-unit
+    nightly charge, so dividing by price annualizes it.
+    """
+    if price <= 0:
+        raise ValueError("price must be positive")
+    return points * tick_size / price * day_count
 
 
 def micro_lot_specs(
@@ -215,6 +269,27 @@ class SessionConfig:
 
 
 @dataclass(frozen=True)
+class CfdConfig:
+    """Broker mechanics specific to CFDs: financing timing and margin rules."""
+
+    # UTC hour at which the broker rolls positions over and charges financing.
+    # Most brokers roll at 00:00 server time, commonly 21:00 or 22:00 UTC.
+    rollover_hour: int = 21
+    # Weekday whose rollover carries three nights, covering the weekend value
+    # date (Mon=0, so 2 is Wednesday -- the usual convention).
+    triple_swap_weekday: int = 2
+    nights_on_triple_swap: float = 3.0
+    # Day-count basis for annualized financing. Metals and FX conventionally 360.
+    financing_day_count: float = 360.0
+    # Margin level (equity / used margin) below which no new position may open.
+    margin_call_level: float = 1.0
+    # Margin level at which the broker force-closes. 0.5 is a common 50%.
+    stop_out_level: float = 0.5
+    # Whether financing is modelled at all. Turn off to isolate its impact.
+    charge_financing: bool = True
+
+
+@dataclass(frozen=True)
 class StrategyConfig:
     """Complete strategy definition."""
 
@@ -224,6 +299,7 @@ class StrategyConfig:
     signal: SignalConfig = field(default_factory=SignalConfig)
     risk: RiskConfig = field(default_factory=RiskConfig)
     session: SessionConfig = field(default_factory=SessionConfig)
+    cfd: CfdConfig = field(default_factory=CfdConfig)
     specs: Dict[str, InstrumentSpec] = field(
         default_factory=lambda: dict(DEFAULT_SPECS)
     )
@@ -292,6 +368,22 @@ class StrategyConfig:
         if r.max_concurrent_positions < 1:
             raise ValueError("risk.max_concurrent_positions must be >= 1")
 
+        cfd = self.cfd
+        if not 0 <= cfd.rollover_hour <= 23:
+            raise ValueError("cfd.rollover_hour must be in [0, 23]")
+        if not 0 <= cfd.triple_swap_weekday <= 6:
+            raise ValueError("cfd.triple_swap_weekday must be in [0, 6]")
+        if cfd.nights_on_triple_swap < 1:
+            raise ValueError("cfd.nights_on_triple_swap must be >= 1")
+        if cfd.financing_day_count <= 0:
+            raise ValueError("cfd.financing_day_count must be positive")
+        if not 0 <= cfd.stop_out_level <= cfd.margin_call_level:
+            raise ValueError("cfd stop_out_level must satisfy 0 <= stop_out <= margin_call")
+        for symbol in self.symbols():
+            spec = self.spec(symbol)
+            if not 0 < spec.margin_rate <= 1:
+                raise ValueError(f"{symbol}: margin_rate must be in (0, 1]")
+
         sess = self.session
         for hour in (
             sess.start_hour,
@@ -341,6 +433,7 @@ class StrategyConfig:
             "signal": SignalConfig,
             "risk": RiskConfig,
             "session": SessionConfig,
+            "cfd": CfdConfig,
         }
         for name, factory in groups.items():
             if name in payload and isinstance(payload[name], Mapping):

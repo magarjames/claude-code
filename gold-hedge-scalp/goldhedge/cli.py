@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Sequence, Tuple
 
 from .config import DEFAULT_SPECS, StrategyConfig, micro_lot_specs
 from .data import AlignedData, Series, align, generate_synthetic, write_csv
-from .costs import check_account_viability
+from .costs import check_account_viability, commission_usd
 from .engine import Backtester
 from .metrics import evaluate, format_report
 
@@ -344,16 +344,87 @@ def cmd_samples(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_financing(args: argparse.Namespace) -> int:
+    """Overnight financing: what it costs, and when it overtakes the spread."""
+    config = _build_config(args)
+    notional = args.notional
+    beta = args.beta
+    gold = config.spec(config.primary)
+
+    print("CFD overnight financing")
+    print(f"  rollover {config.cfd.rollover_hour:02d}:00 UTC, "
+          f"triple swap on weekday {config.cfd.triple_swap_weekday}, "
+          f"{config.cfd.financing_day_count:.0f}-day basis")
+    print()
+    print(f"{'symbol':<10}{'long %/yr':>11}{'short %/yr':>12}{'margin':>9}"
+          f"{'long $/night':>14}{'short $/night':>15}")
+    print("-" * 71)
+    for symbol in config.symbols():
+        spec = config.spec(symbol)
+        print(
+            f"{symbol:<10}{spec.swap_long_annual * 100:>11.2f}"
+            f"{spec.swap_short_annual * 100:>12.2f}"
+            f"{spec.margin_rate * 100:>8.1f}%"
+            f"{spec.financing(notional, 1):>14,.2f}"
+            f"{spec.financing(-notional, 1):>15,.2f}"
+        )
+    print(f"  (per {notional:,.0f} of notional)")
+    print()
+
+    # A hedged basket always pays the expensive side on one leg.
+    print(f"Hedged basket: {notional:,.0f} gold, beta {beta} hedge")
+    worst = 0.0
+    for direction, label in ((1, "long residual "), (-1, "short residual")):
+        gold_notional = direction * notional
+        nightly = gold.financing(gold_notional, 1)
+        detail = [f"{config.primary} {nightly:+,.2f}"]
+        for symbol in config.hedges:
+            spec = config.spec(symbol)
+            hedge_notional = -beta * gold_notional
+            leg = spec.financing(hedge_notional, 1)
+            nightly += leg
+            detail.append(f"{symbol} {leg:+,.2f}")
+        worst = min(worst, nightly) if worst else nightly
+        print(f"  {label}  {nightly:>9,.2f}/night   ({', '.join(detail)})")
+    print()
+    print("  Financing is NOT hedged: whichever way the basket points, one leg")
+    print("  pays the borrow rate while the other receives almost nothing back.")
+    print()
+
+    # Breakeven: nights of financing equal to one round turn of spread.
+    round_turn = 2 * gold.cost_per_unit_per_side() / args.gold_price * notional
+    round_turn += commission_usd(gold, notional / args.gold_price)
+    for symbol in config.hedges:
+        spec = config.spec(symbol)
+        price = args.gold_price / args.gold_silver_ratio if symbol == "XAGUSD" else args.dxy_price
+        hedge_notional = beta * notional
+        round_turn += 2 * spec.cost_per_unit_per_side() / price * hedge_notional
+        round_turn += commission_usd(spec, hedge_notional / price)
+
+    nightly_cost = abs(worst)
+    print(f"  Round-turn spread + commission  {round_turn:>10,.2f}")
+    print(f"  Financing per night             {nightly_cost:>10,.2f}")
+    if nightly_cost > 0:
+        print(f"  Breakeven holding period        {round_turn / nightly_cost:>10.1f} nights")
+        print()
+        print("  Shorter than that, spread dominates and financing is a rounding")
+        print("  error. Longer, and the swap is the trade's main cost.")
+    return 0
+
+
 def cmd_specs(args: argparse.Namespace) -> int:
-    print(f"{'symbol':<10}{'units/lot':>11}{'spread':>10}{'slip(tk)':>10}{'comm/lot':>10}{'RT bps @ ref':>14}")
-    print("-" * 65)
+    print(f"{'symbol':<10}{'units/lot':>11}{'spread':>10}{'slip(tk)':>10}"
+          f"{'comm/lot':>10}{'RT bps @ ref':>14}{'margin':>9}{'swap L/S %':>14}")
+    print("-" * 88)
     reference = {"XAUUSD": 2400.0, "XAGUSD": 28.0, "DXY": 104.0}
     for name, spec in DEFAULT_SPECS.items():
         price = reference.get(name, 100.0)
         bps = 2 * spec.cost_per_unit_per_side() / price * 1e4
+        swap = f"{spec.swap_long_annual * 100:.1f}/{spec.swap_short_annual * 100:+.1f}"
         print(
             f"{name:<10}{spec.units_per_lot:>11,.0f}{spec.spread:>10.4f}"
             f"{spec.slippage_ticks:>10.1f}{spec.commission_per_lot:>10.2f}{bps:>14.2f}"
+            f"{spec.margin_rate * 100:>8.1f}%{swap:>14}"
         )
     print()
     print("RT bps is the round-turn spread+slippage cost as basis points of")
@@ -472,6 +543,15 @@ def build_parser() -> argparse.ArgumentParser:
     add_synth(samples)
     samples.add_argument("--samples", type=int, default=40, help="independent windows to run")
     samples.set_defaults(func=cmd_samples)
+
+    financing = sub.add_parser("financing", help="overnight swap cost and its breakeven")
+    add_common(financing)
+    financing.add_argument("--notional", type=float, default=100_000.0)
+    financing.add_argument("--beta", type=float, default=0.5)
+    financing.add_argument("--gold-price", type=float, default=3600.0)
+    financing.add_argument("--gold-silver-ratio", type=float, default=88.0)
+    financing.add_argument("--dxy-price", type=float, default=104.0)
+    financing.set_defaults(func=cmd_financing)
 
     minsize = sub.add_parser("minsize", help="smallest account that can trade the basket")
     add_common(minsize)

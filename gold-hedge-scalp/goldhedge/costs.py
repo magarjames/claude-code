@@ -148,6 +148,16 @@ def hedge_units(
     return units
 
 
+def margin_level(equity: float, used_margin: float) -> float:
+    """Equity over margin held. Brokers force-close when this falls too far.
+
+    Returns infinity when nothing is open, which is what a flat account has.
+    """
+    if used_margin <= 0:
+        return math.inf
+    return equity / used_margin
+
+
 @dataclass(frozen=True)
 class ViabilityCheck:
     """Whether an account is large enough to trade a hedged basket at all.

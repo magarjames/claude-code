@@ -195,3 +195,29 @@ class TestSamplesCommand:
     def test_honors_the_micro_flag(self, capsys):
         assert main(["samples", "--samples", "3", "--bars", "3000", "--micro"]) == 0
         assert "lot grid 0.001" in capsys.readouterr().out
+
+
+class TestFinancingCommand:
+    def test_reports_rates_and_breakeven(self, capsys):
+        assert main(["financing"]) == 0
+        out = capsys.readouterr().out
+        assert "Breakeven holding period" in out
+        assert "XAUUSD" in out and "XAGUSD" in out
+
+    def test_both_basket_directions_cost_money(self, capsys):
+        main(["financing"])
+        out = capsys.readouterr().out
+        long_line = next(l for l in out.splitlines() if "long residual" in l)
+        short_line = next(l for l in out.splitlines() if "short residual" in l)
+        # Whichever way the basket points, the nightly figure is a charge.
+        assert "-" in long_line.split("/night")[0]
+        assert "-" in short_line.split("/night")[0]
+
+    def test_notional_scales_the_figures(self, capsys):
+        main(["financing", "--notional", "1000000"])
+        assert "1,000,000" in capsys.readouterr().out
+
+    def test_specs_shows_margin_and_swap(self, capsys):
+        main(["specs"])
+        out = capsys.readouterr().out
+        assert "margin" in out and "swap" in out

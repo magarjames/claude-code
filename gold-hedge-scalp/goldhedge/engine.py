@@ -18,16 +18,18 @@ from __future__ import annotations
 import math
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
 from .config import StrategyConfig
+from .config import CfdConfig
 from .costs import (
     Fill,
     close_fill,
     commission_usd,
     execute,
     hedge_units,
+    margin_level,
     size_position,
 )
 from .data import AlignedData
@@ -62,14 +64,44 @@ class Position:
     commission: float
     entry_cost: float
     bars_held: int = 0
+    # Accrued financing, signed as P&L: negative is a charge.
+    financing: float = 0.0
+    nights_held: float = 0.0
 
     def unrealized(self, mids: Dict[str, float]) -> float:
         """Mark-to-market at mid, before exit costs and commission."""
         return sum(leg.unrealized(mids[symbol]) for symbol, leg in self.legs.items())
 
     def open_pnl(self, mids: Dict[str, float]) -> float:
-        """Mark-to-market including the commission already committed."""
-        return self.unrealized(mids) - self.commission
+        """Mark-to-market including committed commission and accrued financing."""
+        return self.unrealized(mids) - self.commission + self.financing
+
+    def used_margin(self, mids: Dict[str, float], config: "StrategyConfig") -> float:
+        """Margin the broker holds against both legs, at current prices.
+
+        Additive across instruments: a silver short does not release margin held
+        against a gold long, because they are different products.
+        """
+        total = 0.0
+        for symbol, leg in self.legs.items():
+            total += config.spec(symbol).required_margin(leg.units * mids[symbol])
+        return total
+
+    def accrue_financing(
+        self, mids: Dict[str, float], config: "StrategyConfig", nights: float
+    ) -> float:
+        """Charge ``nights`` of financing on both legs and return the amount."""
+        if nights <= 0:
+            return 0.0
+        charge = 0.0
+        for symbol, leg in self.legs.items():
+            spec = config.spec(symbol)
+            charge += spec.financing(
+                leg.units * mids[symbol], nights, config.cfd.financing_day_count
+            )
+        self.financing += charge
+        self.nights_held += nights
+        return charge
 
 
 @dataclass
@@ -90,6 +122,8 @@ class Trade:
     gross_pnl: float       # at mid prices, before any cost
     cost: float            # spread + slippage, both legs, both sides
     commission: float
+    financing: float       # overnight swap on both legs, signed as P&L
+    nights_held: float
     net_pnl: float
     equity_after: float
     exit_reason: ExitReason
@@ -115,6 +149,8 @@ class BacktestResult:
     bars: int
     bar_seconds: float
     blocked: Counter = field(default_factory=Counter)
+    financing_paid: float = 0.0
+    stop_outs: int = 0
     hedge_samples: List[float] = field(default_factory=list)
     residual_returns: List[float] = field(default_factory=list)
     primary_returns: List[float] = field(default_factory=list)
@@ -140,6 +176,34 @@ class BacktestResult:
         if primary_var <= 0:
             return 0.0
         return 1.0 - variance(self.residual_returns) / primary_var
+
+
+def rollover_nights(prev_ts: datetime, ts: datetime, cfd: CfdConfig) -> float:
+    """Financing nights charged between two bars.
+
+    A broker charges at each daily rollover, and triples one weekday's charge to
+    cover the weekend value date. Rollovers landing on Saturday or Sunday are not
+    charged separately -- that is exactly what the triple is for, and counting
+    both would double-bill the weekend.
+    """
+    offset = timedelta(hours=cfd.rollover_hour)
+    previous_epoch = (prev_ts - offset).date()
+    current_epoch = (ts - offset).date()
+    if current_epoch <= previous_epoch:
+        return 0.0
+
+    nights = 0.0
+    day = previous_epoch
+    while day < current_epoch:
+        day += timedelta(days=1)
+        if day.weekday() >= 5:  # no rollover over the weekend itself
+            continue
+        nights += (
+            cfd.nights_on_triple_swap
+            if day.weekday() == cfd.triple_swap_weekday
+            else 1.0
+        )
+    return nights
 
 
 def _in_session(ts: datetime, config: StrategyConfig) -> bool:
@@ -197,6 +261,9 @@ class Backtester:
         position: Optional[Position] = None
         # (kind, payload) decided at bar i-1's close, filled at bar i's open.
         pending: Optional[Tuple[str, object]] = None
+        previous_ts: Optional[datetime] = None
+        financing_paid = 0.0
+        stop_outs = 0
         last_betas: Dict[str, float] = {}
         prev_estimate: Optional[HedgeEstimate] = None
 
@@ -235,6 +302,19 @@ class Backtester:
                         blocked=blocked,
                     )
 
+            # --- 1b. Charge financing for any rollover crossed ------------------
+            if (
+                position is not None
+                and previous_ts is not None
+                and config.cfd.charge_financing
+            ):
+                nights = rollover_nights(previous_ts, ts, config.cfd)
+                if nights > 0:
+                    financing_paid += position.accrue_financing(
+                        mids_open, config, nights
+                    )
+            previous_ts = ts
+
             # --- 2. Roll the day boundary --------------------------------------
             bar_day = ts.date()
             if current_day is None or bar_day != current_day:
@@ -258,9 +338,11 @@ class Backtester:
             state = self.signal.update(resid)
 
             # --- 4. Mark to market ---------------------------------------------
+            level = math.inf
             if position is not None:
                 position.bars_held += 1
                 equity = cash + position.open_pnl(mids_close)
+                level = margin_level(equity, position.used_margin(mids_close, config))
             else:
                 equity = cash
             peak_equity = max(peak_equity, equity)
@@ -282,9 +364,12 @@ class Backtester:
                     in_session=in_session,
                     drawdown_breached=drawdown_breached,
                     daily_breached=daily_breached,
+                    margin_level_now=level,
                 )
+                if reason is ExitReason.STOP_OUT:
+                    stop_outs += 1
                 if reason is not None:
-                    if i == n - 1:
+                    if reason is ExitReason.STOP_OUT or i == n - 1:
                         trade, cash = self._close_position(
                             position, mids_close, i, ts, cash, reason
                         )
@@ -337,6 +422,8 @@ class Backtester:
             bars=n,
             bar_seconds=data.median_bar_seconds(),
             blocked=blocked,
+            financing_paid=financing_paid,
+            stop_outs=stop_outs,
             hedge_samples=hedge_samples,
             residual_returns=residual_series,
             primary_returns=primary_series,
@@ -354,8 +441,14 @@ class Backtester:
         in_session: bool,
         drawdown_breached: bool,
         daily_breached: bool,
+        margin_level_now: float = math.inf,
     ) -> Optional[ExitReason]:
-        """Most severe applicable exit wins."""
+        """Most severe applicable exit wins.
+
+        The broker's stop-out outranks everything: it is not a choice.
+        """
+        if margin_level_now < self.config.cfd.stop_out_level:
+            return ExitReason.STOP_OUT
         if drawdown_breached:
             return ExitReason.DRAWDOWN_STOP
         if daily_breached:
@@ -419,6 +512,15 @@ class Backtester:
         # Does the expected move actually pay for two round turns? The z-score is
         # scale free, so a textbook-looking 2.5-sigma setup on a residual worth a
         # few basis points is a guaranteed donation to the spread.
+        # Would the broker even allow this? Margin is held on both legs.
+        prospective_margin = sum(
+            config.spec(symbol).required_margin(leg.units * mids[symbol])
+            for symbol, leg in legs.items()
+        )
+        if margin_level(equity, prospective_margin) < config.cfd.margin_call_level:
+            blocked["insufficient margin"] += 1
+            return None
+
         expected_move = max(abs(state.z) - config.signal.exit_z, 0.0) * state.index_sd
         expected_gross = abs(filled_notional) * expected_move
         round_turn_cost = 2.0 * entry_cost + commission
@@ -464,7 +566,8 @@ class Backtester:
             exit_cost += fill.slippage_cost
 
         cost = position.entry_cost + exit_cost
-        net_pnl = gross_pnl - cost - position.commission
+        # financing is already signed as P&L, so it adds rather than subtracts.
+        net_pnl = gross_pnl - cost - position.commission + position.financing
         cash += net_pnl
 
         trade = Trade(
@@ -482,6 +585,8 @@ class Backtester:
             gross_pnl=gross_pnl,
             cost=cost,
             commission=position.commission,
+            financing=position.financing,
+            nights_held=position.nights_held,
             net_pnl=net_pnl,
             equity_after=cash,
             exit_reason=reason,

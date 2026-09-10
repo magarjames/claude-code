@@ -38,6 +38,7 @@ class ExitReason(Enum):
     STOP_Z = "stop_z"
     TIME = "time_stop"
     HARD_STOP = "hard_stop"
+    STOP_OUT = "broker_stop_out"
     HEDGE_INVALID = "hedge_invalid"
     SESSION_CLOSE = "session_close"
     DAILY_LOSS = "daily_loss_limit"

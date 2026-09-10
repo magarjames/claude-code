@@ -117,6 +117,63 @@ data = align(generate_synthetic(), config.symbols())
 print(format_report(Backtester(config).run(data)))
 ```
 
+## CFD mechanics
+
+Spot metals at a retail broker *are* CFDs, so the engine models what that
+actually implies: overnight financing, margin, and the broker's stop-out.
+
+```bash
+python3 -m goldhedge.cli financing
+```
+
+**Financing is not hedged.** This is the part that surprises people. A broker
+quotes a spread around the benchmark rate — gold long −6.5%/yr, short +0.5%/yr —
+so whichever way the basket points, one leg pays the borrow while the other
+receives almost nothing back:
+
+| Basket | Per night on $100k gold, β 0.5 |
+|---|---|
+| Long residual (long gold / short silver) | **−$17.36** (XAUUSD −18.06, XAGUSD +0.69) |
+| Short residual (short gold / long silver) | **−$7.64** (XAUUSD +1.39, XAGUSD −9.03) |
+
+Being market-neutral in *price* buys nothing in *financing*. Note the asymmetry:
+short-residual baskets are less than half the carry of long-residual ones.
+
+**Breakeven holding period: ~2.9 nights.** One round turn of spread and
+commission on that basket is ~$49.60; financing is ~$17.36/night. Below three
+nights the spread dominates and swap is a rounding error; beyond it, swap is the
+trade's main cost.
+
+**The default config pays zero financing**, and that is deliberate — the session
+ends at 20:00 UTC and rollover is at 21:00, so nothing is carried. Widening the
+session changes that:
+
+| Scenario | Trades | Nights | Gross | Spread | Swap | Net |
+|---|---|---|---|---|---|---|
+| Default: flat before rollover | 56 | 0 | 8,136 | −5,003 | 0 | **2,747** |
+| 24h session, holds overnight | 89 | 13 | 13,467 | −8,006 | −120 | **4,724** |
+
+For a scalper, spread outweighs financing ~65:1. It only becomes the dominant
+cost if you hold for days.
+
+### Margin and stop-out
+
+Margin is held on **both legs and is additive** — a silver short does not release
+margin against a gold long, because they are different products. At ESMA retail
+caps (gold 20:1, silver 10:1) a β-0.5 basket ties up ~10% of gold notional:
+
+| Gross leverage | Margin level | |
+|---|---|---|
+| 5× (the strategy's own cap) | 2.00 | comfortable |
+| 10× | 1.00 | margin call — no new positions |
+| 20× | 0.50 | broker stop-out |
+
+Two gates enforce this: an entry is refused if it would open below
+`margin_call_level`, and an open position is force-closed at `stop_out_level`
+via `ExitReason.STOP_OUT`, which outranks every other exit — it is not a choice.
+At the default 5× cap neither ever fires; at 25× the entry gate blocks
+essentially everything.
+
 ## Account size: the other hard floor
 
 Cost is one constraint; **lot granularity is a second, and it bites small
@@ -203,13 +260,13 @@ inner join and silently drops timestamps missing from either series.
 | `data.py` | Bar loading, multi-symbol alignment, synthetic feed |
 | `hedge.py` | Rolling weighted-least-squares hedge ratios, correlation gate |
 | `signal.py` | Residual index, z-score, entry/exit rules |
-| `costs.py` | Fills, spread/slippage/commission, position sizing |
+| `costs.py` | Fills, spread/slippage/commission, sizing, margin |
 | `engine.py` | Event-driven backtest, position and trade accounting |
 | `metrics.py` | Performance stats, cost attribution, reporting |
 | `cli.py` | Command-line interface |
 
-Commands: `specs`, `minsize`, `demo`, `backtest`, `costs`, `sweep`, `samples`,
-`write-synthetic`.
+Commands: `specs`, `minsize`, `financing`, `demo`, `backtest`, `costs`, `sweep`,
+`samples`, `write-synthetic`.
 
 ## Risk controls
 
@@ -248,9 +305,11 @@ Read these before trusting a number this produces.
    `StrategyConfig.specs`. The defaults are plausible retail ECN numbers, not
    your broker's. Gold spreads widen hard around NFP, CPI and FOMC; a fixed
    spread does not capture that.
-4. **No swap/financing costs.** Positions held overnight pay carry on both legs.
-   The session filter closes daily by default, so this is usually moot — but not
-   if you widen the session.
+4. **Financing is modelled, but the rates are assumptions.** Swap is charged at
+   rollover with the triple-swap convention, and the defaults are plausible retail
+   numbers (gold −6.5%/+0.5% annual). Your broker's are on its contract-specs
+   page and can be several points worse. `swap_points_to_annual()` converts an
+   MT5 points quote.
 5. **Parameters were tuned on synthetic data.** They express the cost logic above
    (wide entries, full targets, patient holds), which transfers; the specific
    numbers do not. Re-fit on your own bars, out of sample.
@@ -264,7 +323,7 @@ Read these before trusting a number this produces.
 
 ```bash
 pip install pytest
-python3 -m pytest tests/ -q     # 266 tests
+python3 -m pytest tests/ -q     # 322 tests
 ```
 
 Coverage worth knowing about:
@@ -277,6 +336,8 @@ Coverage worth knowing about:
 - **Beta recovery** — known betas are recovered from constructed data, including
   multivariate and near-collinear cases.
 - **Long/short symmetry** — every exit rule mirrors exactly.
+- **CFD mechanics** — rollover night counting including triple swap and the
+  weekend, financing sign conventions, margin levels, and stop-out priority.
 
 ## A note on what this is
 
