@@ -97,6 +97,24 @@ DEFAULT_SPECS: Dict[str, InstrumentSpec] = {
 }
 
 
+def micro_lot_specs(
+    specs: Dict[str, InstrumentSpec] | None = None,
+    min_lot: float = 0.001,
+) -> Dict[str, InstrumentSpec]:
+    """Same instruments on a finer lot grid, as micro-lot brokers offer.
+
+    Lot granularity is what locks a small account out of a two-legged basket, so
+    this is the single change that moves the minimum viable equity the most.
+    Spreads are usually a touch wider on such accounts -- adjust ``specs`` too if
+    yours are.
+    """
+    source = specs if specs is not None else DEFAULT_SPECS
+    return {
+        name: replace(spec, min_lot=min_lot, lot_step=min_lot)
+        for name, spec in source.items()
+    }
+
+
 @dataclass(frozen=True)
 class HedgeConfig:
     """Rolling hedge-ratio estimation.

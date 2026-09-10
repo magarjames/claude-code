@@ -156,3 +156,42 @@ class TestCommands:
         assert main(["demo", "--bars", "4000", "--hedge", "XAGUSD,DXY", "--json"]) == 0
         payload = json.loads(capsys.readouterr().out)
         assert set(payload["leg_pnl"]) == {"XAUUSD", "XAGUSD", "DXY"}
+
+
+class TestMinsizeCommand:
+    def test_reports_a_small_account_as_unviable(self, capsys):
+        assert main(["minsize", "--set", "risk.starting_equity=1000"]) == 0
+        out = capsys.readouterr().out
+        assert "CANNOT trade" in out
+        assert "MINIMUM VIABLE EQUITY" in out
+
+    def test_reports_a_large_account_as_viable(self, capsys):
+        assert main(["minsize", "--set", "risk.starting_equity=250000"]) == 0
+        assert "CAN trade" in capsys.readouterr().out
+
+    def test_micro_lots_lower_the_minimum(self, capsys):
+        def minimum(argv):
+            main(argv)
+            for line in capsys.readouterr().out.splitlines():
+                if "MINIMUM VIABLE EQUITY" in line:
+                    return float(line.split()[3].replace(",", ""))
+            raise AssertionError("minimum not printed")
+
+        standard = minimum(["minsize", "--set", "risk.starting_equity=1000"])
+        micro = minimum(["minsize", "--micro", "--set", "risk.starting_equity=1000"])
+        assert micro < standard
+
+    def test_gold_price_flows_through(self, capsys):
+        main(["minsize", "--gold-price", "5000"])
+        assert "5,000" in capsys.readouterr().out
+
+
+class TestSamplesCommand:
+    def test_reports_a_distribution(self, capsys):
+        assert main(["samples", "--samples", "4", "--bars", "3000"]) == 0
+        out = capsys.readouterr().out
+        assert "p50" in out and "winning windows" in out
+
+    def test_honors_the_micro_flag(self, capsys):
+        assert main(["samples", "--samples", "3", "--bars", "3000", "--micro"]) == 0
+        assert "lot grid 0.001" in capsys.readouterr().out

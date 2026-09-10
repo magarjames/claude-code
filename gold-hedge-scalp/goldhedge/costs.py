@@ -10,8 +10,8 @@ reduced variance.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Dict
+from dataclasses import dataclass, field
+from typing import Dict, List
 
 from .config import InstrumentSpec, RiskConfig
 
@@ -146,3 +146,103 @@ def hedge_units(
             continue
         units[symbol] = -beta * gold_notional / price
     return units
+
+
+@dataclass(frozen=True)
+class ViabilityCheck:
+    """Whether an account is large enough to trade a hedged basket at all.
+
+    Lot granularity, not signal quality, is what stops a small account. The gold
+    leg has a floor (one minimum lot) and so does every hedge leg, and the hedge
+    has to land close to ``beta * gold_notional`` or it is not a hedge.
+    """
+
+    equity: float
+    min_gold_notional: float
+    min_gold_leverage: float
+    required_gold_notional: float
+    hedge_detail: Dict[str, Dict[str, float]]
+    equity_for_risk: float
+    equity_for_leverage: float
+    minimum_viable_equity: float
+    binding_constraint: str
+    tradable: bool
+    notes: List[str] = field(default_factory=list)
+
+
+def check_account_viability(
+    config,
+    gold_price: float,
+    hedge_prices: Dict[str, float],
+    betas: Dict[str, float],
+    stop_fraction: float = 0.002,
+    hedge_tolerance: float = 0.10,
+) -> ViabilityCheck:
+    """Compute the smallest account that can trade this basket properly.
+
+    ``stop_fraction`` is the typical adverse move to the z-stop, and
+    ``hedge_tolerance`` the largest acceptable relative error between the hedge
+    you want and the hedge the lot grid lets you buy.
+    """
+    risk = config.risk
+    gold_spec = config.spec(config.primary)
+    min_gold_notional = gold_spec.min_lot * gold_spec.units_per_lot * gold_price
+
+    def equity_for_notional(notional: float) -> float:
+        """Equity needed to carry ``notional`` within both risk and leverage caps."""
+        by_risk = notional * stop_fraction / risk.risk_per_trade
+        by_leverage = notional / risk.max_gross_leverage
+        return max(by_risk, by_leverage)
+
+    required_gold_notional = min_gold_notional
+    hedge_detail: Dict[str, Dict[str, float]] = {}
+    notes: List[str] = []
+
+    for symbol, beta in betas.items():
+        spec = config.spec(symbol)
+        price = hedge_prices.get(symbol, 0.0)
+        if price <= 0 or beta == 0.0:
+            continue
+        min_notional = spec.min_lot * spec.units_per_lot * price
+        step_notional = spec.lot_step * spec.units_per_lot * price
+        wanted = abs(beta) * min_gold_notional
+
+        # Gold notional big enough that this hedge clears its minimum lot AND
+        # its lot step is fine enough to land inside the tolerance.
+        gold_for_min = min_notional / abs(beta)
+        gold_for_precision = step_notional / (abs(beta) * hedge_tolerance)
+        gold_needed = max(gold_for_min, gold_for_precision)
+        required_gold_notional = max(required_gold_notional, gold_needed)
+
+        hedge_detail[symbol] = {
+            "beta": beta,
+            "wanted_notional": wanted,
+            "min_notional": min_notional,
+            "step_notional": step_notional,
+            "reachable_at_min_gold": 1.0 if wanted >= min_notional else 0.0,
+            "gold_notional_needed": gold_needed,
+        }
+        if wanted < min_notional:
+            notes.append(
+                f"{symbol}: hedge wants {wanted:,.0f} but one minimum lot is "
+                f"{min_notional:,.0f} -- the smallest gold position cannot be hedged"
+            )
+
+    equity_for_risk = required_gold_notional * stop_fraction / risk.risk_per_trade
+    equity_for_leverage = required_gold_notional / risk.max_gross_leverage
+    minimum_viable_equity = max(equity_for_risk, equity_for_leverage)
+    binding = "risk per trade" if equity_for_risk >= equity_for_leverage else "gross leverage"
+
+    return ViabilityCheck(
+        equity=risk.starting_equity,
+        min_gold_notional=min_gold_notional,
+        min_gold_leverage=min_gold_notional / risk.starting_equity if risk.starting_equity else float("inf"),
+        required_gold_notional=required_gold_notional,
+        hedge_detail=hedge_detail,
+        equity_for_risk=equity_for_risk,
+        equity_for_leverage=equity_for_leverage,
+        minimum_viable_equity=minimum_viable_equity,
+        binding_constraint=binding,
+        tradable=risk.starting_equity >= minimum_viable_equity,
+        notes=notes,
+    )

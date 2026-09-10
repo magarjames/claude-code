@@ -117,6 +117,84 @@ data = align(generate_synthetic(), config.symbols())
 print(format_report(Backtester(config).run(data)))
 ```
 
+## Account size: the other hard floor
+
+Cost is one constraint; **lot granularity is a second, and it bites small
+accounts before any signal question arises.** Check before anything else:
+
+```bash
+python3 -m goldhedge.cli minsize --set risk.starting_equity=1000
+```
+
+A two-legged basket has to clear a minimum lot on *both* legs, and the hedge has
+to land near `beta x gold_notional` or it is not a hedge. At standard lots
+(0.01 min) and gold near 3,600/oz:
+
+| | Standard lots | Micro lots (0.001) |
+|---|---|---|
+| Smallest gold position | 1 oz = $3,600 | 0.1 oz = $360 |
+| Silver hedge wanted (beta 0.5) | $1,800 | $180 |
+| One minimum silver lot | $2,045 | $205 |
+| Hedge reachable? | **no** | **no** |
+| Minimum viable equity | **$32,700** | **$3,270** |
+
+The silver minimum lot is *larger than the hedge you need*, so the smallest gold
+position cannot be hedged at all. Gold notional has to rise to roughly $41,000
+before the hedge lands within 10% of its target — and carrying that at 0.25%
+risk per trade needs about $32,700 of equity.
+
+**On $1,000 the engine opens nothing** and reports `gold size below min lot`. It
+refuses rather than running the gold leg naked, which is correct: an unhedged
+gold position was never what was sized.
+
+What actually makes a small account work:
+
+- **Micro-lot account** (`--micro`) — the single biggest lever, ~10x lower floor.
+- **Accept more risk per trade** — $1,000 on micro lots needs roughly **0.8%**
+  per trade rather than 0.25%, because the minimum position is already ~3.8x
+  equity. That is a deliberate trade, not a free one.
+- **A cheaper, finer-grained hedge** — DXY quotes in smaller notional steps than
+  a 5,000 oz silver lot.
+
+## Judging a short window
+
+One week of 5-minute bars is ~1,440 bars, and warmup alone eats 361 of them at
+the shortened windows. What is left produces **4-12 trades**. That is not a
+sample you can conclude anything from:
+
+```bash
+python3 -m goldhedge.cli samples --samples 40 --bars 1440 --micro \
+    --set risk.starting_equity=1000 --set risk.risk_per_trade=0.008
+```
+
+40 independent one-week windows on the synthetic feed:
+
+```
+  trades per window   min 4  median 8  max 12
+  return %            mean -0.25   sd 3.60
+  winning windows     19/40
+    p0      -8.69%
+    p50     -0.27%
+    p100    +5.87%
+```
+
+A single week lands anywhere in a ±3.6% band. Judge this on the distribution,
+never on one week — including a week that looks great.
+
+## Running it on real bars
+
+This repo ships no market data and the session that built it had no network
+access to fetch any. Export your own from MT5 (right-click chart -> Save As), a
+TradingView export, or any broker API, then:
+
+```bash
+python3 -m goldhedge.cli backtest \
+    --data XAUUSD=xau_5m.csv --data XAGUSD=xag_5m.csv --trades
+```
+
+Both symbols must cover the same period at the same bar size; alignment is an
+inner join and silently drops timestamps missing from either series.
+
 ## Layout
 
 | Module | Purpose |
@@ -129,6 +207,9 @@ print(format_report(Backtester(config).run(data)))
 | `engine.py` | Event-driven backtest, position and trade accounting |
 | `metrics.py` | Performance stats, cost attribution, reporting |
 | `cli.py` | Command-line interface |
+
+Commands: `specs`, `minsize`, `demo`, `backtest`, `costs`, `sweep`, `samples`,
+`write-synthetic`.
 
 ## Risk controls
 
@@ -183,7 +264,7 @@ Read these before trusting a number this produces.
 
 ```bash
 pip install pytest
-python3 -m pytest tests/ -q     # 248 tests
+python3 -m pytest tests/ -q     # 266 tests
 ```
 
 Coverage worth knowing about:

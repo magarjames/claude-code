@@ -17,8 +17,9 @@ import sys
 from dataclasses import replace
 from typing import Any, Dict, List, Sequence, Tuple
 
-from .config import DEFAULT_SPECS, StrategyConfig
+from .config import DEFAULT_SPECS, StrategyConfig, micro_lot_specs
 from .data import AlignedData, Series, align, generate_synthetic, write_csv
+from .costs import check_account_viability
 from .engine import Backtester
 from .metrics import evaluate, format_report
 
@@ -74,6 +75,8 @@ def _build_config(args: argparse.Namespace) -> StrategyConfig:
         config = replace(config, hedges=[s.strip() for s in args.hedge.split(",") if s.strip()])
     if getattr(args, "set", None):
         config = _apply_overrides(config, args.set)
+    if getattr(args, "micro", False):
+        config = replace(config, specs=micro_lot_specs(config.specs))
     config.validate()
     return config
 
@@ -246,6 +249,101 @@ def cmd_costs(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_minsize(args: argparse.Namespace) -> int:
+    config = _build_config(args)
+    gold_price = args.gold_price
+    ratio = args.gold_silver_ratio
+    prices = {"XAGUSD": gold_price / ratio, "DXY": args.dxy_price}
+    hedge_prices = {s: prices[s] for s in config.hedges if s in prices}
+    betas = {s: args.beta for s in config.hedges}
+
+    check = check_account_viability(
+        config, gold_price, hedge_prices, betas,
+        stop_fraction=args.stop_fraction, hedge_tolerance=args.hedge_tolerance,
+    )
+
+    print("Minimum account size for a hedged gold basket")
+    print(f"  {config.primary} hedged with {', '.join(config.hedges)}")
+    print(f"  assumed gold {gold_price:,.0f}/oz, beta {args.beta}, "
+          f"stop {args.stop_fraction * 100:.2f}%, lot grid "
+          f"{config.spec(config.primary).min_lot}")
+    print()
+    print(f"  Smallest gold position   {check.min_gold_notional:>12,.0f} notional")
+    print(f"    on {check.equity:,.0f} of equity   {check.min_gold_leverage:>12.1f}x leverage")
+    print()
+    for symbol, detail in check.hedge_detail.items():
+        reachable = "yes" if detail["reachable_at_min_gold"] else "NO"
+        print(f"  {symbol} hedge")
+        print(f"    wants                  {detail['wanted_notional']:>12,.0f}")
+        print(f"    one minimum lot is     {detail['min_notional']:>12,.0f}   reachable: {reachable}")
+        print(f"    one lot step is        {detail['step_notional']:>12,.0f}")
+    print()
+    print(f"  Gold notional needed     {check.required_gold_notional:>12,.0f}")
+    print(f"  Equity for risk cap      {check.equity_for_risk:>12,.0f}")
+    print(f"  Equity for leverage cap  {check.equity_for_leverage:>12,.0f}")
+    print(f"  MINIMUM VIABLE EQUITY    {check.minimum_viable_equity:>12,.0f}   "
+          f"(binding: {check.binding_constraint})")
+    print()
+    verdict = "CAN trade" if check.tradable else "CANNOT trade"
+    print(f"  {check.equity:,.0f} {verdict} this basket.")
+    for note in check.notes:
+        print(f"    - {note}")
+    if not check.tradable:
+        print()
+        print("  Options: raise equity, use a micro-lot account (--micro), drop to a")
+        print("  single cheaper hedge, or accept a deliberately larger risk per trade.")
+    return 0
+
+
+def cmd_samples(args: argparse.Namespace) -> int:
+    """Run the same strategy over many independent windows.
+
+    A single short window -- one week of 5-minute bars is under a dozen trades --
+    carries enough noise to show almost any result. This puts a band around it.
+    """
+    base = _build_config(args)
+    returns: List[float] = []
+    trade_counts: List[int] = []
+
+    for seed in range(args.seed, args.seed + args.samples):
+        data = _synthetic_data(base, args.bars, seed)
+        perf = evaluate(Backtester(base).run(data))
+        returns.append(perf.total_return * 100.0)
+        trade_counts.append(perf.trades)
+
+    if not returns:
+        print("no samples run")
+        return 0
+
+    ordered = sorted(returns)
+    n = len(ordered)
+    mean = sum(returns) / n
+    variance = sum((r - mean) ** 2 for r in returns) / n
+    sd = math.sqrt(variance)
+
+    def percentile(q: float) -> float:
+        return ordered[min(int(q / 100 * (n - 1)), n - 1)]
+
+    bars_per_day = 86400 / 300  # 5-minute bars
+    print(f"{args.samples} independent windows of {args.bars} bars "
+          f"(~{args.bars / bars_per_day:.1f} trading days each)")
+    print(f"  equity {base.risk.starting_equity:,.0f}   "
+          f"lot grid {base.spec(base.primary).min_lot}   "
+          f"risk/trade {base.risk.risk_per_trade * 100:.2f}%")
+    print()
+    print(f"  trades per window   min {min(trade_counts)}  "
+          f"median {sorted(trade_counts)[n // 2]}  max {max(trade_counts)}")
+    print(f"  return %            mean {mean:+.2f}   sd {sd:.2f}")
+    print(f"  winning windows     {sum(1 for r in returns if r > 0)}/{n}")
+    print()
+    for q in (0, 10, 25, 50, 75, 90, 100):
+        print(f"    p{q:<4} {percentile(q):+8.2f}%")
+    print()
+    print(f"  One window lands anywhere in a +/-{sd:.1f}% band. Judge the strategy")
+    print("  on the distribution, never on a single window.")
+    return 0
+
+
 def cmd_specs(args: argparse.Namespace) -> int:
     print(f"{'symbol':<10}{'units/lot':>11}{'spread':>10}{'slip(tk)':>10}{'comm/lot':>10}{'RT bps @ ref':>14}")
     print("-" * 65)
@@ -322,6 +420,11 @@ def build_parser() -> argparse.ArgumentParser:
             metavar="KEY=VALUE",
             help="override a config field, e.g. --set signal.entry_z=2.5",
         )
+        p.add_argument(
+            "--micro",
+            action="store_true",
+            help="use a micro-lot grid (0.001 min lot) instead of standard lots",
+        )
 
     def add_synth(p: argparse.ArgumentParser) -> None:
         p.add_argument("--bars", type=int, default=8000, help="synthetic bars to generate")
@@ -363,6 +466,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     specs = sub.add_parser("specs", help="show instrument cost specs")
     specs.set_defaults(func=cmd_specs)
+
+    samples = sub.add_parser("samples", help="distribution of outcomes over many windows")
+    add_common(samples)
+    add_synth(samples)
+    samples.add_argument("--samples", type=int, default=40, help="independent windows to run")
+    samples.set_defaults(func=cmd_samples)
+
+    minsize = sub.add_parser("minsize", help="smallest account that can trade the basket")
+    add_common(minsize)
+    minsize.add_argument("--gold-price", type=float, default=3600.0)
+    minsize.add_argument("--gold-silver-ratio", type=float, default=88.0)
+    minsize.add_argument("--dxy-price", type=float, default=104.0)
+    minsize.add_argument("--beta", type=float, default=0.5)
+    minsize.add_argument("--stop-fraction", type=float, default=0.002)
+    minsize.add_argument("--hedge-tolerance", type=float, default=0.10)
+    minsize.set_defaults(func=cmd_minsize)
 
     dump = sub.add_parser("write-synthetic", help="dump synthetic CSVs in the expected format")
     add_synth(dump)

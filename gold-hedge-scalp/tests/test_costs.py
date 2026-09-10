@@ -190,3 +190,121 @@ class TestRealSpecs:
         gold_bps = 2 * XAUUSD.cost_per_unit_per_side() / 2400.0 * 1e4
         silver_bps = 2 * XAGUSD.cost_per_unit_per_side() / 28.0 * 1e4
         assert silver_bps > 5 * gold_bps
+
+
+class TestAccountViability:
+    """Lot granularity, not signal quality, is what locks out a small account."""
+
+    def _config(self, equity, specs=None):
+        from goldhedge.config import RiskConfig, StrategyConfig
+
+        kwargs = {"risk": RiskConfig(starting_equity=equity)}
+        if specs is not None:
+            kwargs["specs"] = specs
+        return StrategyConfig(**kwargs)
+
+    def test_a_small_account_cannot_trade(self):
+        from goldhedge.costs import check_account_viability
+
+        check = check_account_viability(
+            self._config(1000.0), 3600.0, {"XAGUSD": 41.0}, {"XAGUSD": 0.5}
+        )
+        assert not check.tradable
+        assert check.minimum_viable_equity > 1000.0
+
+    def test_a_large_account_can(self):
+        from goldhedge.costs import check_account_viability
+
+        check = check_account_viability(
+            self._config(200_000.0), 3600.0, {"XAGUSD": 41.0}, {"XAGUSD": 0.5}
+        )
+        assert check.tradable
+
+    def test_the_minimum_lot_hedge_is_flagged_as_unreachable(self):
+        from goldhedge.costs import check_account_viability
+
+        check = check_account_viability(
+            self._config(1000.0), 3600.0, {"XAGUSD": 41.0}, {"XAGUSD": 0.5}
+        )
+        assert check.hedge_detail["XAGUSD"]["reachable_at_min_gold"] == 0.0
+        assert any("cannot be hedged" in note for note in check.notes)
+
+    def test_micro_lots_lower_the_minimum_by_roughly_ten_times(self):
+        from goldhedge.config import micro_lot_specs
+        from goldhedge.costs import check_account_viability
+
+        standard = check_account_viability(
+            self._config(1000.0), 3600.0, {"XAGUSD": 41.0}, {"XAGUSD": 0.5}
+        )
+        micro = check_account_viability(
+            self._config(1000.0, micro_lot_specs()), 3600.0, {"XAGUSD": 41.0}, {"XAGUSD": 0.5}
+        )
+        assert micro.minimum_viable_equity < standard.minimum_viable_equity / 5
+
+    def test_leverage_is_reported_against_equity(self):
+        from goldhedge.costs import check_account_viability
+
+        check = check_account_viability(
+            self._config(1000.0), 3600.0, {"XAGUSD": 41.0}, {"XAGUSD": 0.5}
+        )
+        assert check.min_gold_notional == pytest.approx(3600.0)
+        assert check.min_gold_leverage == pytest.approx(3.6)
+
+    def test_a_looser_risk_budget_lowers_the_minimum(self):
+        from goldhedge.config import RiskConfig, StrategyConfig
+        from goldhedge.costs import check_account_viability
+
+        tight = check_account_viability(
+            StrategyConfig(risk=RiskConfig(starting_equity=1000.0, risk_per_trade=0.0025)),
+            3600.0, {"XAGUSD": 41.0}, {"XAGUSD": 0.5},
+        )
+        loose = check_account_viability(
+            StrategyConfig(risk=RiskConfig(starting_equity=1000.0, risk_per_trade=0.01)),
+            3600.0, {"XAGUSD": 41.0}, {"XAGUSD": 0.5},
+        )
+        assert loose.minimum_viable_equity < tight.minimum_viable_equity
+
+    def test_zero_beta_hedge_is_skipped(self):
+        from goldhedge.costs import check_account_viability
+
+        check = check_account_viability(
+            self._config(1000.0), 3600.0, {"XAGUSD": 41.0}, {"XAGUSD": 0.0}
+        )
+        assert "XAGUSD" not in check.hedge_detail
+
+    def test_binding_constraint_is_named(self):
+        from goldhedge.costs import check_account_viability
+
+        check = check_account_viability(
+            self._config(1000.0), 3600.0, {"XAGUSD": 41.0}, {"XAGUSD": 0.5}
+        )
+        assert check.binding_constraint in ("risk per trade", "gross leverage")
+
+
+class TestMicroLotSpecs:
+    def test_lowers_min_lot_and_step(self):
+        from goldhedge.config import micro_lot_specs
+
+        specs = micro_lot_specs()
+        assert specs["XAUUSD"].min_lot == 0.001
+        assert specs["XAUUSD"].lot_step == 0.001
+
+    def test_leaves_contract_size_and_spread_alone(self):
+        from goldhedge.config import DEFAULT_SPECS, micro_lot_specs
+
+        specs = micro_lot_specs()
+        assert specs["XAUUSD"].units_per_lot == DEFAULT_SPECS["XAUUSD"].units_per_lot
+        assert specs["XAUUSD"].spread == DEFAULT_SPECS["XAUUSD"].spread
+
+    def test_does_not_mutate_the_defaults(self):
+        from goldhedge.config import DEFAULT_SPECS, micro_lot_specs
+
+        micro_lot_specs()
+        assert DEFAULT_SPECS["XAUUSD"].min_lot == 0.01
+
+    def test_enables_a_position_the_standard_grid_refuses(self):
+        from goldhedge.config import micro_lot_specs
+        from goldhedge.costs import execute
+
+        assert execute(XAUUSD, 0.3, 3600.0) is None
+        assert execute(micro_lot_specs()["XAUUSD"], 0.3, 3600.0) is not None
