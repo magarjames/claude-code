@@ -1,0 +1,386 @@
+"""Command-line entry point.
+
+    python3 -m goldhedge.cli demo
+    python3 -m goldhedge.cli backtest --data XAUUSD=gold.csv --data XAGUSD=silver.csv
+    python3 -m goldhedge.cli sweep --param signal.entry_z=2.0,2.5,3.0
+    python3 -m goldhedge.cli costs --scale 0.25,0.5,1,2
+"""
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+import math
+import os
+import sys
+from dataclasses import replace
+from typing import Any, Dict, List, Sequence, Tuple
+
+from .config import DEFAULT_SPECS, StrategyConfig
+from .data import AlignedData, Series, align, generate_synthetic, write_csv
+from .engine import Backtester
+from .metrics import evaluate, format_report
+
+
+def _parse_value(raw: str) -> Any:
+    text = raw.strip()
+    lowered = text.lower()
+    if lowered in ("none", "null"):
+        return None
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    try:
+        if "." in text or "e" in lowered:
+            return float(text)
+        return int(text)
+    except ValueError:
+        return text
+
+
+def _apply_overrides(config: StrategyConfig, assignments: Sequence[str]) -> StrategyConfig:
+    overrides: Dict[str, Any] = {}
+    for assignment in assignments:
+        if "=" not in assignment:
+            raise SystemExit(f"--set expects key=value, got {assignment!r}")
+        key, raw = assignment.split("=", 1)
+        overrides[key.strip()] = _parse_value(raw)
+    return config.with_overrides(**overrides)
+
+
+def _scale_costs(config: StrategyConfig, factor: float) -> StrategyConfig:
+    """Multiply every instrument's spread, slippage and commission by ``factor``."""
+    specs = {
+        name: replace(
+            spec,
+            spread=spec.spread * factor,
+            slippage_ticks=spec.slippage_ticks * factor,
+            commission_per_lot=spec.commission_per_lot * factor,
+        )
+        for name, spec in config.specs.items()
+    }
+    return replace(config, specs=specs)
+
+
+def _build_config(args: argparse.Namespace) -> StrategyConfig:
+    if getattr(args, "config", None):
+        with open(args.config, encoding="utf-8") as handle:
+            config = StrategyConfig.from_dict(json.load(handle))
+    else:
+        config = StrategyConfig()
+    if getattr(args, "hedge", None):
+        config = replace(config, hedges=[s.strip() for s in args.hedge.split(",") if s.strip()])
+    if getattr(args, "set", None):
+        config = _apply_overrides(config, args.set)
+    config.validate()
+    return config
+
+
+def _load_data(args: argparse.Namespace, config: StrategyConfig) -> AlignedData:
+    from .data import load_csv
+
+    mapping: Dict[str, Series] = {}
+    for entry in args.data:
+        if "=" not in entry:
+            raise SystemExit(f"--data expects SYMBOL=path.csv, got {entry!r}")
+        symbol, path = entry.split("=", 1)
+        symbol = symbol.strip()
+        if not os.path.exists(path):
+            raise SystemExit(f"no such file: {path}")
+        mapping[symbol] = load_csv(path, symbol)
+    missing = [s for s in config.symbols() if s not in mapping]
+    if missing:
+        raise SystemExit(
+            f"missing --data for: {', '.join(missing)} "
+            f"(strategy trades {config.primary} hedged with {', '.join(config.hedges)})"
+        )
+    return align(mapping, config.symbols())
+
+
+def _synthetic_data(config: StrategyConfig, bars: int, seed: int) -> AlignedData:
+    series = generate_synthetic(n_bars=bars, seed=seed)
+    missing = [s for s in config.symbols() if s not in series]
+    if missing:
+        raise SystemExit(
+            f"the synthetic generator does not produce {', '.join(missing)}; "
+            "it emits XAUUSD, XAGUSD and DXY"
+        )
+    return align(series, config.symbols())
+
+
+def _summary_row(config: StrategyConfig, data: AlignedData, label: str) -> Tuple[str, Any]:
+    result = Backtester(config).run(data)
+    perf = evaluate(result)
+    return label, perf
+
+
+def cmd_demo(args: argparse.Namespace) -> int:
+    config = _build_config(args)
+    data = _synthetic_data(config, args.bars, args.seed)
+    result = Backtester(config).run(data)
+    if args.json:
+        perf = evaluate(result)
+        print(json.dumps(_perf_to_dict(perf), indent=2))
+    else:
+        print(format_report(result, "Hedged gold scalp - SYNTHETIC data"))
+        print()
+        print("NOTE: this feed has mean reversion built into gold's residual on")
+        print("purpose. A good number here proves the pipeline runs; it says")
+        print("nothing about whether the edge exists in real gold. Run")
+        print("`backtest` against your own bars before drawing conclusions.")
+    return 0
+
+
+def cmd_backtest(args: argparse.Namespace) -> int:
+    config = _build_config(args)
+    data = _load_data(args, config)
+    result = Backtester(config).run(data)
+    if args.json:
+        print(json.dumps(_perf_to_dict(evaluate(result)), indent=2))
+    else:
+        print(format_report(result))
+    if args.trades:
+        _print_trades(result)
+    return 0
+
+
+def _print_trades(result) -> None:
+    print()
+    print(f"{'entry':<17}{'exit':<17}{'dir':<6}{'bars':>5}{'z':>7}{'gross':>10}{'cost':>9}{'net':>10}  reason")
+    for trade in result.trades:
+        print(
+            f"{trade.entry_ts:%Y-%m-%d %H:%M}  "
+            f"{trade.exit_ts:%Y-%m-%d %H:%M}  "
+            f"{trade.direction.name:<6}"
+            f"{trade.bars_held:>5}"
+            f"{trade.entry_z:>7.2f}"
+            f"{trade.gross_pnl:>10.2f}"
+            f"{-(trade.cost + trade.commission):>9.2f}"
+            f"{trade.net_pnl:>10.2f}  {trade.exit_reason.value}"
+        )
+
+
+def cmd_sweep(args: argparse.Namespace) -> int:
+    base = _build_config(args)
+    data = _load_data(args, base) if args.data else _synthetic_data(base, args.bars, args.seed)
+
+    axes: List[Tuple[str, List[Any]]] = []
+    for spec in args.param:
+        if "=" not in spec:
+            raise SystemExit(f"--param expects key=v1,v2,..., got {spec!r}")
+        key, raw_values = spec.split("=", 1)
+        values = [_parse_value(v) for v in raw_values.split(",") if v.strip()]
+        if not values:
+            raise SystemExit(f"--param {key} has no values")
+        axes.append((key.strip(), values))
+    if not axes:
+        raise SystemExit("sweep needs at least one --param")
+
+    keys = [key for key, _ in axes]
+    combos = list(itertools.product(*[values for _, values in axes]))
+    if len(combos) > args.max_runs:
+        raise SystemExit(
+            f"sweep would run {len(combos)} backtests; raise --max-runs to allow it"
+        )
+
+    header = "".join(f"{key.split('.')[-1]:>12}" for key in keys)
+    print(f"{header}{'trades':>8}{'net':>12}{'return%':>9}{'PF':>7}{'sharpe':>8}{'maxDD%':>8}{'cost/gross':>11}")
+    print("-" * (len(header) + 54))
+
+    rows = []
+    for combo in combos:
+        overrides = dict(zip(keys, combo))
+        try:
+            config = base.with_overrides(**overrides)
+            config.validate()
+        except (ValueError, KeyError) as exc:
+            values = "".join(f"{str(v):>12}" for v in combo)
+            print(f"{values}   skipped: {exc}")
+            continue
+        perf = evaluate(Backtester(config).run(data))
+        rows.append((overrides, perf))
+        values = "".join(f"{str(v):>12}" for v in combo)
+        pf = "inf" if math.isinf(perf.profit_factor) else f"{perf.profit_factor:.2f}"
+        share = perf.costs.cost_share_of_gross
+        share_text = "inf" if math.isinf(share) else f"{share * 100:.0f}%"
+        print(
+            f"{values}{perf.trades:>8}{perf.net_pnl:>12,.0f}"
+            f"{perf.total_return * 100:>9.2f}{pf:>7}"
+            f"{perf.sharpe:>8.2f}{perf.max_drawdown_pct * 100:>8.2f}{share_text:>11}"
+        )
+
+    if rows:
+        best = max(rows, key=lambda item: item[1].net_pnl)
+        print()
+        print("best by net P&L:", json.dumps(best[0], default=str))
+    return 0
+
+
+def cmd_costs(args: argparse.Namespace) -> int:
+    base = _build_config(args)
+    data = _load_data(args, base) if args.data else _synthetic_data(base, args.bars, args.seed)
+    scales = [float(s) for s in args.scale.split(",") if s.strip()]
+
+    print("Execution-cost sensitivity")
+    print("How the same signal performs as spread, slippage and commission scale.")
+    print()
+    print(f"{'x costs':>9}{'trades':>8}{'gross':>11}{'costs':>11}{'net':>11}{'return%':>9}{'cost/gross':>11}")
+    print("-" * 70)
+    for scale in scales:
+        config = _scale_costs(base, scale)
+        perf = evaluate(Backtester(config).run(data))
+        costs = perf.costs
+        total_cost = costs.spread_and_slippage + costs.commission
+        share = costs.cost_share_of_gross
+        share_text = "inf" if math.isinf(share) else f"{share * 100:.0f}%"
+        print(
+            f"{scale:>9.2f}{perf.trades:>8}{costs.gross_pnl:>11,.0f}"
+            f"{-total_cost:>11,.0f}{perf.net_pnl:>11,.0f}"
+            f"{perf.total_return * 100:>9.2f}{share_text:>11}"
+        )
+    print()
+    print("1.00 is the spread/commission set in StrategyConfig.specs. Scale it to")
+    print("your own broker's fills before trusting any row here.")
+    return 0
+
+
+def cmd_specs(args: argparse.Namespace) -> int:
+    print(f"{'symbol':<10}{'units/lot':>11}{'spread':>10}{'slip(tk)':>10}{'comm/lot':>10}{'RT bps @ ref':>14}")
+    print("-" * 65)
+    reference = {"XAUUSD": 2400.0, "XAGUSD": 28.0, "DXY": 104.0}
+    for name, spec in DEFAULT_SPECS.items():
+        price = reference.get(name, 100.0)
+        bps = 2 * spec.cost_per_unit_per_side() / price * 1e4
+        print(
+            f"{name:<10}{spec.units_per_lot:>11,.0f}{spec.spread:>10.4f}"
+            f"{spec.slippage_ticks:>10.1f}{spec.commission_per_lot:>10.2f}{bps:>14.2f}"
+        )
+    print()
+    print("RT bps is the round-turn spread+slippage cost as basis points of")
+    print("notional. Gold is the cheap leg; every hedge candidate costs more, and")
+    print("that gap is what the hedge has to earn back in variance reduction.")
+    return 0
+
+
+def cmd_write_synthetic(args: argparse.Namespace) -> int:
+    os.makedirs(args.out, exist_ok=True)
+    series = generate_synthetic(n_bars=args.bars, seed=args.seed)
+    for symbol, data in series.items():
+        path = os.path.join(args.out, f"{symbol}.csv")
+        write_csv(data, path)
+        print(f"wrote {len(data)} bars -> {path}")
+    return 0
+
+
+def _perf_to_dict(perf) -> Dict[str, Any]:
+    def clean(value: Any) -> Any:
+        if isinstance(value, float) and math.isinf(value):
+            return None
+        return value
+
+    return {
+        "trades": perf.trades,
+        "win_rate": clean(perf.win_rate),
+        "net_pnl": clean(perf.net_pnl),
+        "total_return": clean(perf.total_return),
+        "profit_factor": clean(perf.profit_factor),
+        "expectancy": clean(perf.expectancy),
+        "sharpe": clean(perf.sharpe),
+        "max_drawdown": clean(perf.max_drawdown),
+        "max_drawdown_pct": clean(perf.max_drawdown_pct),
+        "avg_bars_held": clean(perf.avg_bars_held),
+        "exposure": clean(perf.exposure),
+        "exit_mix": perf.exit_mix,
+        "gross_pnl": clean(perf.costs.gross_pnl),
+        "spread_and_slippage": clean(perf.costs.spread_and_slippage),
+        "commission": clean(perf.costs.commission),
+        "cost_share_of_gross": clean(perf.costs.cost_share_of_gross),
+        "avg_cost_bps": clean(perf.costs.avg_cost_bps),
+        "leg_pnl": {k: clean(v) for k, v in perf.costs.leg_costs.items()},
+        "hedge_effectiveness_fit": clean(perf.fit_hedge_effectiveness),
+        "hedge_effectiveness_realized": clean(perf.realized_hedge_effectiveness),
+        "halted": perf.halted,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="goldhedge",
+        description="Correlated-instrument hedged scalper for gold (XAUUSD).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--config", help="JSON strategy config to load")
+        p.add_argument("--hedge", help="comma-separated hedge symbols, e.g. XAGUSD,DXY")
+        p.add_argument(
+            "--set",
+            action="append",
+            default=[],
+            metavar="KEY=VALUE",
+            help="override a config field, e.g. --set signal.entry_z=2.5",
+        )
+
+    def add_synth(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--bars", type=int, default=8000, help="synthetic bars to generate")
+        p.add_argument("--seed", type=int, default=7, help="synthetic RNG seed")
+
+    demo = sub.add_parser("demo", help="run on generated data to check the pipeline")
+    add_common(demo)
+    add_synth(demo)
+    demo.add_argument("--json", action="store_true")
+    demo.set_defaults(func=cmd_demo)
+
+    backtest = sub.add_parser("backtest", help="run on your own CSV bars")
+    add_common(backtest)
+    backtest.add_argument(
+        "--data", action="append", required=True, metavar="SYMBOL=PATH",
+        help="bar CSV per symbol; repeat for each",
+    )
+    backtest.add_argument("--trades", action="store_true", help="print the trade blotter")
+    backtest.add_argument("--json", action="store_true")
+    backtest.set_defaults(func=cmd_backtest)
+
+    sweep = sub.add_parser("sweep", help="grid-search parameters")
+    add_common(sweep)
+    add_synth(sweep)
+    sweep.add_argument("--data", action="append", metavar="SYMBOL=PATH")
+    sweep.add_argument(
+        "--param", action="append", required=True, metavar="KEY=V1,V2",
+        help="axis to sweep, e.g. --param signal.entry_z=2.0,2.5,3.0",
+    )
+    sweep.add_argument("--max-runs", type=int, default=200)
+    sweep.set_defaults(func=cmd_sweep)
+
+    costs = sub.add_parser("costs", help="sensitivity to execution quality")
+    add_common(costs)
+    add_synth(costs)
+    costs.add_argument("--data", action="append", metavar="SYMBOL=PATH")
+    costs.add_argument("--scale", default="0.25,0.5,1,1.5,2")
+    costs.set_defaults(func=cmd_costs)
+
+    specs = sub.add_parser("specs", help="show instrument cost specs")
+    specs.set_defaults(func=cmd_specs)
+
+    dump = sub.add_parser("write-synthetic", help="dump synthetic CSVs in the expected format")
+    add_synth(dump)
+    dump.add_argument("--out", default="data", help="output directory")
+    dump.set_defaults(func=cmd_write_synthetic)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except (ValueError, KeyError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

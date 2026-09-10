@@ -1,0 +1,204 @@
+# Gold hedge scalp
+
+A correlated-instrument hedged scalper for gold (XAUUSD), with a backtest engine
+and cost analysis. Pure Python standard library — no numpy, no pandas, no install
+step.
+
+## The idea
+
+Most of gold's minute-to-minute variance is a factor it shares with the rest of
+the dollar/metals complex. A naked gold scalp is mostly a bet on that factor.
+
+This strategy regresses gold's returns on one or more correlated instruments
+(silver, the dollar index), subtracts the explained part, and scalps what's left
+— the **residual**: gold-specific dislocation, with the common factor hedged out.
+
+```
+residual_return = gold_return - Σ βᵢ · hedgeᵢ_return
+residual_index  = cumulative sum of residual_return
+signal          = z-score of residual_index over a rolling window
+```
+
+Enter when the residual index is stretched (|z| ≥ 2.5), exit when it reverts to
+its mean. Every gold position carries hedge legs sized at `-βᵢ × gold_notional`,
+so the basket is neutral to the factor and exposed only to the residual.
+
+β is re-estimated every bar by weighted least squares over a trailing window
+(240 bars, 60-bar EWMA half-life by default), and **lagged one bar** so the
+residual at bar *t* only uses information available at *t-1*.
+
+## The finding that shapes everything
+
+**A correlated hedge on gold is an execution-cost problem before it is a signal
+problem.** Round-turn cost as basis points of notional, at typical retail spreads:
+
+| Instrument | Spread | Round-turn cost |
+|---|---|---|
+| XAUUSD | 0.25 | **1.21 bps** |
+| DXY | 0.030 | **3.27 bps** |
+| XAGUSD | 0.025 | **11.07 bps** |
+
+Silver's *relative* spread is ~9× gold's. Hedging $100k of gold with ~$50k of
+silver costs several times what the gold leg costs. On the synthetic feed the
+hedge leg's net P&L is consistently and heavily negative — it is a cost centre
+that has to earn its keep in variance reduction alone.
+
+That single fact drives most of the design:
+
+- **Wide entry threshold** (`entry_z = 2.5`) — only large dislocations clear the
+  cost floor.
+- **Full reversion target** (`exit_z = 0.0`) — partial takes don't pay for two
+  round turns.
+- **Patient holds** (`max_hold_bars = 150`) — cost is paid on entry, so exiting
+  early is pure loss.
+- **A hard edge floor** (`min_edge_ratio = 2.0`) — a setup must expect at least
+  2× its own round-turn cost in gross profit, or it is refused. The z-score is
+  scale-free; without this, a textbook 2.5σ setup on a residual worth three basis
+  points is a guaranteed donation to the spread.
+
+Run `python3 -m goldhedge.cli costs` to see how sharply this binds:
+
+```
+  x costs  trades      gross      costs        net  return% cost/gross
+     0.25      36      5,485       -873      4,612     4.61        16%
+     0.50      36      5,580     -1,739      3,841     3.84        31%
+     1.00      37      4,962     -3,673      1,289     1.29        74%
+     2.00      38      4,017     -7,431     -3,414    -3.41       185%
+```
+
+Same signal throughout. Execution quality alone decides whether it makes or
+loses money. **Get a quote on your real spreads before anything else.**
+
+## Quick start
+
+```bash
+cd gold-hedge-scalp
+
+python3 -m goldhedge.cli specs      # instrument cost table
+python3 -m goldhedge.cli demo       # end-to-end run on generated data
+python3 -m goldhedge.cli costs      # execution-cost sensitivity
+```
+
+Run it on your own bars:
+
+```bash
+# See the expected CSV format
+python3 -m goldhedge.cli write-synthetic --out data
+
+python3 -m goldhedge.cli backtest \
+    --data XAUUSD=data/XAUUSD.csv \
+    --data XAGUSD=data/XAGUSD.csv \
+    --trades
+```
+
+CSVs need a header and a timestamp plus close column; `open/high/low/volume` are
+optional and common spellings are recognized (`time`/`date`, `o`/`h`/`l`/`c`).
+Timestamps may be ISO-8601 or epoch seconds/millis; naive ones are read as UTC.
+
+Hedge with a basket, and override any config field:
+
+```bash
+python3 -m goldhedge.cli demo --hedge XAGUSD,DXY \
+    --set signal.entry_z=3.0 --set hedge.lookback=480
+
+python3 -m goldhedge.cli sweep \
+    --param signal.entry_z=2.0,2.5,3.0 \
+    --param signal.max_hold_bars=48,150
+```
+
+As a library:
+
+```python
+from goldhedge import Backtester, StrategyConfig, align, generate_synthetic
+from goldhedge.metrics import format_report
+
+config = StrategyConfig().with_overrides(**{"signal.entry_z": 2.75})
+data = align(generate_synthetic(), config.symbols())
+print(format_report(Backtester(config).run(data)))
+```
+
+## Layout
+
+| Module | Purpose |
+|---|---|
+| `config.py` | Strategy/risk/session/instrument configuration + validation |
+| `data.py` | Bar loading, multi-symbol alignment, synthetic feed |
+| `hedge.py` | Rolling weighted-least-squares hedge ratios, correlation gate |
+| `signal.py` | Residual index, z-score, entry/exit rules |
+| `costs.py` | Fills, spread/slippage/commission, position sizing |
+| `engine.py` | Event-driven backtest, position and trade accounting |
+| `metrics.py` | Performance stats, cost attribution, reporting |
+| `cli.py` | Command-line interface |
+
+## Risk controls
+
+Each is enforced in the engine and covered by tests:
+
+- **Per-trade risk** — size so a move to the z-stop costs `risk_per_trade` of equity.
+- **Hard USD stop** — backstop at `hard_stop_multiple` × the risk budget, for when
+  the residual stop gets jumped.
+- **Gross leverage cap** on gold notional.
+- **Daily loss limit** — stop opening for the rest of the day after a set drawdown
+  from the day's starting equity.
+- **Max drawdown stop** — flatten and halt permanently.
+- **Correlation gate** — if the hedge's multiple correlation drops below
+  `min_abs_corr`, β is forced to zero and no new position is opened. An open
+  position exits on `HEDGE_INVALID`: once the hedge stops neutralizing, what's
+  left is a naked gold position that was never sized as one.
+- **Session filter** — London through NY only, with the broker rollover window
+  (20:00–22:00 UTC) excluded, where spreads widen to multiples of normal.
+- **Both-legs-or-nothing** — if the hedge leg rounds to zero lots, the trade is
+  refused rather than run unhedged.
+
+## Honest limitations
+
+Read these before trusting a number this produces.
+
+1. **The synthetic feed has the answer baked in.** `generate_synthetic` puts an
+   Ornstein-Uhlenbeck mean-reverting component into gold's residual on purpose.
+   A good result on it proves the pipeline works and nothing else. Real gold may
+   have no such residual reversion at 5-minute horizons — that is the question
+   your own data has to answer.
+2. **Stops are evaluated on bar closes, not intrabar.** A move that pierces the
+   stop and recovers before the close is never registered. This flatters results
+   in fast markets. Bar highs/lows are carried in `AlignedData` if you want to
+   extend it.
+3. **Fills are modelled, not real.** Spread, slippage and commission come from
+   `StrategyConfig.specs`. The defaults are plausible retail ECN numbers, not
+   your broker's. Gold spreads widen hard around NFP, CPI and FOMC; a fixed
+   spread does not capture that.
+4. **No swap/financing costs.** Positions held overnight pay carry on both legs.
+   The session filter closes daily by default, so this is usually moot — but not
+   if you widen the session.
+5. **Parameters were tuned on synthetic data.** They express the cost logic above
+   (wide entries, full targets, patient holds), which transfers; the specific
+   numbers do not. Re-fit on your own bars, out of sample.
+6. **A hedging account is not required here** — the two legs are different
+   instruments, so this works on netting and FIFO accounts. But your broker must
+   quote both symbols with sane spreads, and margin is required on both legs.
+7. **Single position at a time.** `max_concurrent_positions` exists but the engine
+   holds one basket; overlapping baskets would make the hedge accounting ambiguous.
+
+## Tests
+
+```bash
+pip install pytest
+python3 -m pytest tests/ -q     # 248 tests
+```
+
+Coverage worth knowing about:
+
+- **No look-ahead** — perturbing all bars after a cut point must leave every trade
+  that closed before it bit-identical.
+- **Accounting identity** — `net = gross − spread/slippage − commission` for every
+  trade, and ending equity equals starting equity plus the sum of trade P&L.
+- **Hedge neutrality** — gold P&L plus hedge P&L equals notional × residual return.
+- **Beta recovery** — known betas are recovered from constructed data, including
+  multivariate and near-collinear cases.
+- **Long/short symmetry** — every exit rule mirrors exactly.
+
+## A note on what this is
+
+This is research and backtesting tooling. It is not financial advice, it does not
+place orders, and a backtest is not a forecast. Costs, slippage and regime change
+are what separate a good equity curve on historical bars from a live account.
